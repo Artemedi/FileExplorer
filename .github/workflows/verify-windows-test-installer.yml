@@ -1,0 +1,81 @@
+name: Verify Windows test installer
+
+on:
+  push:
+    branches:
+      - ci/windows-test-installer
+    paths:
+      - .github/workflows/verify-windows-test-installer.yml
+
+permissions:
+  actions: read
+
+jobs:
+  verify:
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - name: Download and verify the original installer artifact
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import hashlib
+          import json
+          import os
+          import struct
+          import subprocess
+          import tempfile
+          import zipfile
+          from pathlib import Path
+
+          artifact_id = 15650248545
+          installer_name = 'Explr_0.2.18_x64-setup.exe'
+          with tempfile.TemporaryDirectory(dir=os.environ['RUNNER_TEMP']) as root:
+              directory = Path(root)
+              archive = directory / 'artifact.zip'
+              endpoint = f'repos/{os.environ["GITHUB_REPOSITORY"]}/actions/artifacts/{artifact_id}/zip'
+              with archive.open('wb') as output:
+                  subprocess.run(['gh', 'api', endpoint], stdout=output, check=True)
+              os.environ.pop('GH_TOKEN', None)
+              digest = hashlib.sha256(archive.read_bytes()).hexdigest()
+              assert digest == 'd949fc4092a58da8a3871f5f32f0fae1e0dc3ec091df0abc075bf5809eadeb11'
+              print(f'Artifact {artifact_id} ZIP SHA-256 {digest}')
+
+              with zipfile.ZipFile(archive) as result:
+                  names = {installer_name, 'build.json', 'build.log'}
+                  assert sorted(result.namelist()) == sorted(names | {'SHA256SUMS'})
+                  for line in result.read('SHA256SUMS').decode('ascii').splitlines():
+                      expected, name = line.split('  ', 1)
+                      assert name in names, name
+                      data = result.read(name)
+                      actual = hashlib.sha256(data).hexdigest()
+                      assert data and actual == expected, name
+                      names.remove(name)
+                      print(f'{name} {len(data)} bytes SHA-256 {actual}')
+                  assert not names, names
+
+                  build = json.loads(result.read('build.json').decode('utf-8-sig'))
+                  assert build['application_sha'] == 'e4ca66740aa4652548322918fd7cfeeb7da274c2'
+                  assert build['workflow_sha'] == 'e4386265935611b22213341354671b9f5c9a501a'
+                  assert str(build['run_id']) == '46962058228'
+                  assert build['target'] == 'x86_64-pc-windows-msvc'
+                  assert build['installer'] == installer_name
+                  print(json.dumps(build, indent=2))
+                  installer = Path(result.extract(installer_name, directory))
+
+              extracted = directory / 'contents'
+              seven_zip = Path(os.environ['ProgramFiles']) / '7-Zip' / '7z.exe'
+              subprocess.run(
+                  [str(seven_zip), 'e', str(installer), '-ir!explr.exe', f'-o{extracted}'],
+                  check=True,
+              )
+              with (extracted / 'explr.exe').open('rb') as binary:
+                  assert binary.read(2) == b'MZ'
+                  binary.seek(0x3C)
+                  (pe_offset,) = struct.unpack('<I', binary.read(4))
+                  binary.seek(pe_offset)
+                  assert binary.read(4) == b'PE\x00\x00'
+                  (machine,) = struct.unpack('<H', binary.read(2))
+                  assert machine == 0x8664, hex(machine)
+              print('Embedded explr.exe is PE x86-64.')
