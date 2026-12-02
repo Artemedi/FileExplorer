@@ -23,8 +23,28 @@ built on Windows Server 2022 with Node 22.23.5, npm 10.9.9 and Rust 1.100.1.
 The verification job downloaded the original archive. It checked the
 outer ZIP hash, all three member hashes, the app and workflow SHAs,
 and the build run ID. It extracted `explr.exe` with 7-Zip and verified
-its PE machine type as x86-64. Runtime installation and GUI testing are
-outside this package check.
+its PE machine type as x86-64. Installation and GUI startup are covered by the separate smoke below.
+
+
+## Hosted installation and launch smoke
+
+[Run 46976373752](https://github.com/Artemedi/FileExplorer/actions/runs/46976373752)
+completed successfully on Windows Server 2022 using smoke source
+`3c4f55583b374d08efd95016f1be5d4713640e91`. The job downloaded the
+original artifact and matched the ZIP and installer SHA-256 values above.
+
+| Check | Result |
+| --- | --- |
+| Silent NSIS installation into a fresh path | Exit 0 |
+| Installed `explr.exe` SHA-256 | `e957afc157587d2f2ea2cd95fc643d322e09ac6d132487b329e67e9db67165ae` |
+| Started the installed binary with a disposable fixture | Process and runner both in Windows session 2 |
+| Main window | PID-owned, visible, titled `Explr`, 1028 × 749 client area |
+| Native close | WM_CLOSE, application exit 0 |
+
+[Smoke receipt and process logs](https://github.com/Artemedi/FileExplorer/actions/runs/46976373752/artifacts/15657908151)
+expire on December 10, 2026 at 00:38 MSK. The smoke covers installation,
+startup, main-window visibility and native close. Detailed in-app
+scenarios are outside this smoke.
 
 The hosted package milestone is complete. For local CI, f.9.2c admission
 remains BLOCKED and live controls remain NOT_RUN. The CI controller
