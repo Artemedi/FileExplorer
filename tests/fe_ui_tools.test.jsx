@@ -78,6 +78,7 @@ describe('Wave 4 UI & Tools Regression Tests (TP-FE-UI-09..12)', () => {
 
     afterEach(() => {
         cleanup();
+        vi.restoreAllMocks();
         vi.useRealTimers();
     });
 
@@ -420,13 +421,26 @@ describe('Wave 4 UI & Tools Regression Tests (TP-FE-UI-09..12)', () => {
 
         test('cancels the delayed blur state update when GlobalSearch unmounts', async () => {
             vi.useFakeTimers();
-            mockInvoke.mockResolvedValue({ status: 'Ready', stats: { trie_size: 10 } });
+            mockInvoke.mockImplementation(async (cmd) => cmd === 'get_search_engine_info'
+                ? { status: 'Ready', stats: { trie_size: 10 } }
+                : '{}');
 
             const { unmount } = render(<GlobalSearch isOpen={true} onClose={vi.fn()} />);
-            const input = document.querySelector('.search-input-field');
+            await act(async () => {});
+            const input = screen.getByPlaceholderText('Search files and folders.....');
+            const schedule = vi.spyOn(globalThis, 'setTimeout');
+            const cancel = vi.spyOn(globalThis, 'clearTimeout');
             fireEvent.blur(input);
+            const first = schedule.mock.results.at(-1).value;
+            fireEvent.focus(input);
+            expect(cancel).toHaveBeenCalledWith(first);
+            fireEvent.blur(input);
+            const second = schedule.mock.results.at(-1).value;
+            fireEvent.blur(input);
+            const last = schedule.mock.results.at(-1).value;
+            expect(cancel).toHaveBeenCalledWith(second);
             unmount();
-
+            expect(cancel).toHaveBeenCalledWith(last);
             await act(async () => {
                 vi.advanceTimersByTime(150);
             });

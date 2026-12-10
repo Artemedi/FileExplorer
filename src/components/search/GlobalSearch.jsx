@@ -1015,6 +1015,10 @@ const GlobalSearch = ({ isOpen, onClose }) => {
                                 value={query}
                                 onChange={(e) => setQuery(e.target.value)}
                                 onFocus={() => {
+                                    if (blurTimerRef.current) {
+                                        clearTimeout(blurTimerRef.current);
+                                        blurTimerRef.current = null;
+                                    }
                                     console.log('Input focus event triggered', {
                                         query: query.trim(),
                                         queryLength: query.trim().length,
