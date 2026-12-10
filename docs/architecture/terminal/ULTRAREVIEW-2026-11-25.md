@@ -149,3 +149,20 @@ Coverage architecture/identity/static lifecycle COMPLETE within target; security
 ## 7. Final recommendation
 
 Implement R1 before adding multiple sessions; preserve xterm.js, ssh2 and SFTP. Separate logical identity, lifetime and view. Then R2–R5 sequentially. Review evidence is baseline only; update implementation evidence in separate stage notes, not retroactively label untested results as PASS.
+
+## 8. Release stabilization closeout (2026-12-10)
+
+This closeout records release-gate evidence gathered after the baseline audit. It does not retroactively change the baseline findings above.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Frontend test isolation | DONE | `vitest.config.js` uses `pool: 'forks'`; local full suite passed 148/148. |
+| Windows test duration | VERIFIED | CI run 48536566557 completed the Windows Rust job in about 26 minutes; frontend job completed in 30 seconds. |
+| PR #14 (`fix/test-isolation`) | REQUIRED_VERIFICATION | Branch published, exact-head CI PASS for frontend, Ubuntu Rust and Windows Rust. Merge into protected `main` pending repository policy approval. |
+| PR #13 (UR-FINAL-011) | REQUIRED_VERIFICATION | Existing branch and scope remain separate. Exact-head CI 46170481104 PASS for frontend, Ubuntu Rust and Windows Rust. |
+| Controller verifier | DONE | 38 active tests passed. One Windows symbolic-link test is skipped because symlink privilege is unavailable. |
+| Native Windows isolated GUI gate | BLOCKED_EXTERNAL | Current evidence is host-scoped. A dedicated isolated VM or runner is still required for release certification. |
+| macOS native gate | BLOCKED_EXTERNAL | No available macOS execution environment. macOS remains unverified. |
+| Stable release publication | RELEASE_BLOCKER | Do not publish a new tag until the accepted merge tree, native Windows scope and final release regression are confirmed. |
+
+The remaining release path is finite: merge the reviewed release fixes through the protected repository flow, execute the final Linux and Windows native gates on the accepted merge tree, complete the independent review, verify release artifacts, then publish the next patch release without changing existing tags. Further CI Controller or terminal architecture expansion is deferred.
