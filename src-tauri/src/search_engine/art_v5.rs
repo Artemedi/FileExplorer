@@ -1202,6 +1202,8 @@ impl ART {
                 let node_prefix = node.get_prefix();
                 let prefix_len = node_prefix.len();
                 if depth >= normalized_bytes.len() {
+                    // The query may end at the edge leading to this compressed node.
+                    path_acc.extend_from_slice(node_prefix);
                     break;
                 }
                 let rem = normalized_bytes.len() - depth;
