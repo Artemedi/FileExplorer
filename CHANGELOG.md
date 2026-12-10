@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.19] - Unreleased
+
+### Added
+- Independent SSH terminal sessions and detachable native windows that preserve the live shell.
+
+### Fixed
+- Preserve final terminal output on disconnect and wait for pending input before detach.
+- Detect stalled SSH transport and keep Explorer navigation tied to its owning terminal.
+- Restore the OpenSSL SSH backend on Windows and cancel pending Global Search blur updates when the view closes.
+
 ## [0.2.18] - 2026-11-24
 
 ### Fixed & Improved
