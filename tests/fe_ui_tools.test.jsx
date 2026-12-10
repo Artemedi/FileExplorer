@@ -418,6 +418,20 @@ describe('Wave 4 UI & Tools Regression Tests (TP-FE-UI-09..12)', () => {
             expect(tabEvent.defaultPrevented).toBe(false);
         });
 
+        test('cancels the delayed blur state update when GlobalSearch unmounts', async () => {
+            vi.useFakeTimers();
+            mockInvoke.mockResolvedValue({ status: 'Ready', stats: { trie_size: 10 } });
+
+            const { unmount } = render(<GlobalSearch isOpen={true} onClose={vi.fn()} />);
+            const input = document.querySelector('.search-input-field');
+            fireEvent.blur(input);
+            unmount();
+
+            await act(async () => {
+                vi.advanceTimersByTime(150);
+            });
+        });
+
         test('does not classify README as (Directory), re-filters raw results on filter toggle, and highlights Windows current directory', async () => {
             mockCurrentPath = 'C:\\Users\\Alice';
             mockInvoke.mockImplementation((cmd) => {

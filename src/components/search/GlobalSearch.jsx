@@ -44,6 +44,7 @@ const GlobalSearch = ({ isOpen, onClose }) => {
     const progressIntervalRef = useRef(null);
     const progressErrorCountRef = useRef(0);
     const focusTimerRef = useRef(null);
+    const blurTimerRef = useRef(null);
     const searchInputRef = useRef(null);
     const [filtersExpanded, setFiltersExpanded] = useState(false);
     const [statsExpanded, setStatsExpanded] = useState(false);
@@ -132,6 +133,10 @@ const GlobalSearch = ({ isOpen, onClose }) => {
             if (focusTimerRef.current) {
                 clearTimeout(focusTimerRef.current);
                 focusTimerRef.current = null;
+            }
+            if (blurTimerRef.current) {
+                clearTimeout(blurTimerRef.current);
+                blurTimerRef.current = null;
             }
         };
     }, [isOpen, currentPath]);
@@ -1026,7 +1031,13 @@ const GlobalSearch = ({ isOpen, onClose }) => {
                                 }}
                                 onBlur={() => {
                                     // Delay hiding suggestions to allow clicking on them
-                                    setTimeout(() => setIsInputFocused(false), 150);
+                                    if (blurTimerRef.current) {
+                                        clearTimeout(blurTimerRef.current);
+                                    }
+                                    blurTimerRef.current = setTimeout(() => {
+                                        blurTimerRef.current = null;
+                                        setIsInputFocused(false);
+                                    }, 150);
                                 }}
                                 placeholder="Search files and folders....."
                                 autoFocus
