@@ -191,11 +191,16 @@ describe('TERM-R1 PTY lifecycle', () => {
     });
 
     test('UR-FINAL-005: finalization revokes writes, ignores duplicate exit and reports flush failure', async () => {
+        let register;
         let reject;
+        mockRegister.mockImplementationOnce((_, registerController) => { register = registerController; });
         mockSnapshot.mockReturnValue('last parsed text');
-        mockFlush.mockImplementationOnce(() => new Promise((_, r) => { reject = r; }));
+        const pendingFlush = new Promise((_, r) => { reject = r; });
+        mockFlush.mockReturnValueOnce(pendingFlush);
         render(<Terminal isOpen={true} onToggle={vi.fn()} />);
         const view = await screen.findByTestId('pty-1');
+        await waitFor(() => expect(register).toEqual(expect.any(Function)));
+        act(() => register());
         emit('ssh-pty-exit', { session_id: 'pty-1', reason: 'transport lost' });
         expect(screen.getByRole('button', { name: 'Finishing…' })).toBeDisabled();
         emit('ssh-pty-exit', { session_id: 'pty-1', reason: 'duplicate' });
