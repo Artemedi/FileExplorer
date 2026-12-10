@@ -149,3 +149,23 @@ Coverage architecture/identity/static lifecycle COMPLETE within target; security
 ## 7. Final recommendation
 
 Implement R1 before adding multiple sessions; preserve xterm.js, ssh2 and SFTP. Separate logical identity, lifetime and view. Then R2–R5 sequentially. Review evidence is baseline only; update implementation evidence in separate stage notes, not retroactively label untested results as PASS.
+
+## 8. Release stabilization closeout (2026-12-10)
+
+This closeout records release-gate evidence gathered after the baseline audit. It does not retroactively change the baseline findings above.
+
+| Item | Status | Evidence |
+|---|---|---|
+| Frontend test isolation | MERGED | PR #14 uses `pool: 'forks'` with per-file isolation. |
+| Windows test duration | VERIFIED | CI run 48536566557 completed the Windows Rust job in about 26 minutes; frontend job completed in 30 seconds. |
+| PR #14 (`fix/test-isolation`) | MERGED | Exact-head CI [48556707493](https://github.com/Artemedi/FileExplorer/actions/runs/48556707493) and main CI [48566650371](https://github.com/Artemedi/FileExplorer/actions/runs/48566650371) passed. |
+| PR #13 (UR-FINAL-011) | MERGED | Exact-head CI [46170481104](https://github.com/Artemedi/FileExplorer/actions/runs/46170481104) and main CI [48555071129](https://github.com/Artemedi/FileExplorer/actions/runs/48555071129) passed. |
+| PR #16 (GlobalSearch blur timer and PTY test synchronization) | MERGED | Exact-head CI [48624956860](https://github.com/Artemedi/FileExplorer/actions/runs/48624956860) passed at `b479e5f`. Merged as `5fb82c5` with the same tree. Main CI is tracked in [48625834500](https://github.com/Artemedi/FileExplorer/actions/runs/48625834500). |
+| Frontend regression | PASS | At the PR #16 head, Windows and Linux Docker each passed 151 Vitest tests, 11 codebase audit tests, typecheck, and build. The PTY test retains the disabled Finishing… assertion while the mock flush is pending. |
+| Controller verifier | DONE | 38 active tests passed. One Windows symbolic-link test is skipped because symlink privilege is unavailable. |
+| Native Windows isolated GUI gate | BLOCKED_EXTERNAL | Hyper-V inventory access is denied on the Windows verification host. The earlier hosted installer smoke covered the PR #13 head. Final-tree native GUI and SSH acceptance requires an isolated environment. |
+| Native Linux GUI gate | BLOCKED_EXTERNAL | SSH host-key verification prevents access to Bazzite. Final-tree native GUI and SSH acceptance is pending. |
+| macOS | OUT_OF_SCOPE_FOR_NATIVE_ACCEPTANCE | The current native acceptance scope is Linux and Windows. The release workflow includes macOS Rust checks and packaging. |
+| Stable release publication | RELEASE_BLOCKER | Do not publish a new tag until the accepted merge tree, native Windows scope and final release regression are confirmed. |
+
+The next patch release requires final-tree Linux and Windows native acceptance, independent review, and verification of the new release artifacts before publication.
