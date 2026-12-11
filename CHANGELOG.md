@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.20] - 2026-12-11
+
+### Fixed & Improved
+- **SFTP Copy & Permissions (`chmod` + `sudo` fallback):**
+  - Prevented `copy_file_sftp` from creating a 0-byte destination file when invoked on an SFTP directory before falling back to `copy_directory_sftp`, and normalized trailing slashes on identical-path checks.
+  - Added SFTP conflict/same-location handling in `ContextMenuProvider` and SFTP-to-SFTP copy support in `DualPane`.
+  - Added `Change Permissions...` (`PermissionsModal`, `get_sftp_permissions`, `set_sftp_permissions`) to the right-click context menu for SFTP items with automatic `sudo chmod` fallback on `Permission denied`, plus `sudo` `copy_file`/`copy_dir` fallback in `copySftpItem`.
+- **Accessible Up-Directory Navigation:**
+  - Added an accessible "Up one level" (`Каталог вверх`) button to `NavigationButtons` (disabled at local, UNC, and SFTP roots) and added `aria-label` / root-disabled state to `DualPane` up buttons.
+
 ## [0.2.19] - 2026-12-11
 
 This release contains the complete R1–R4 terminal stabilization closeout, cross-platform CI hardening, native GUI acceptance, and the search correctness fix discovered during release verification.
