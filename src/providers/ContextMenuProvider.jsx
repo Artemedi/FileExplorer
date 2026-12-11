@@ -1174,6 +1174,23 @@ export default function ContextMenuProvider({ children }) {
             }
         );
 
+        if (isSftpPath(contextTarget.path) && selectionCount === 1) {
+            menuItems.push(
+                { type: 'separator' },
+                {
+                    id: 'change-permissions',
+                    label: 'Change Permissions...',
+                    icon: 'settings',
+                    disabled: isProcessing,
+                    action: () => {
+                        document.dispatchEvent(new CustomEvent('open-permissions-modal', {
+                            detail: { item: contextTarget }
+                        }));
+                    }
+                }
+            );
+        }
+
         // Add properties at the end
         menuItems.push(
             { type: 'separator' },

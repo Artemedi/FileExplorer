@@ -102,6 +102,29 @@ pub fn build_sudo_operation_command(
             let safe_dest = posix_shell_quote(validate_remote_path(dest)?);
             Ok(format!("mv -- {safe_path} {safe_dest}"))
         }
+        "copy_file" => {
+            let dest =
+                target_path.ok_or_else(|| "Target path is required for copy_file".to_string())?;
+            let safe_dest = posix_shell_quote(validate_remote_path(dest)?);
+            Ok(format!("cp -p -- {safe_path} {safe_dest}"))
+        }
+        "copy_dir" => {
+            let dest =
+                target_path.ok_or_else(|| "Target path is required for copy_dir".to_string())?;
+            let safe_dest = posix_shell_quote(validate_remote_path(dest)?);
+            Ok(format!("cp -rp -- {safe_path} {safe_dest}"))
+        }
+        "chmod" => {
+            let mode_raw = target_path
+                .ok_or_else(|| "Permission mode is required for chmod".to_string())?
+                .trim();
+            if !(3..=4).contains(&mode_raw.len())
+                || !mode_raw.chars().all(|c| ('0'..='7').contains(&c))
+            {
+                return Err(format!("Invalid octal permission mode: {mode_raw}"));
+            }
+            Ok(format!("chmod -- {mode_raw} {safe_path}"))
+        }
         "read_file" => Ok(format!("cat -- {safe_path}")),
         "write_file" => Ok(format!("tee -- {safe_path} >/dev/null")),
         "list_dir" => Ok(format!(
@@ -769,6 +792,20 @@ mod tests {
             build_sudo_operation_command("list_dir", "/mnt/pg/postgresql/15/main", None).unwrap(),
             "find -- '/mnt/pg/postgresql/15/main' -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0'"
         );
+        assert_eq!(
+            build_sudo_operation_command("chmod", "/var/log/app.log", Some("0644")).unwrap(),
+            "chmod -- 0644 '/var/log/app.log'"
+        );
+        assert_eq!(
+            build_sudo_operation_command("copy_file", "/var/log/app.log", Some("/tmp/app.log")).unwrap(),
+            "cp -p -- '/var/log/app.log' '/tmp/app.log'"
+        );
+        assert_eq!(
+            build_sudo_operation_command("copy_dir", "/var/log/sub", Some("/tmp/sub")).unwrap(),
+            "cp -rp -- '/var/log/sub' '/tmp/sub'"
+        );
+        assert!(build_sudo_operation_command("chmod", "/var/log/app.log", Some("777;rm")).is_err());
+        assert!(build_sudo_operation_command("chmod", "/var/log/app.log", Some("999")).is_err());
         assert!(build_sudo_operation_command("rm_all", "/tmp", None).is_err());
         assert!(build_sudo_operation_command("mkdir", "", None).is_err());
     }

@@ -80,6 +80,8 @@ commands.allow = [
   "has_sftp_credentials",
   "trust_sftp_host_key",
   "store_ssh_profile",
+  "get_sftp_permissions",
+  "set_sftp_permissions",
   "ssh_execute_command",
   "ssh_sudo_exec",
   "ssh_probe_zstd",

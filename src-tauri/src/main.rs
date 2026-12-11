@@ -101,6 +101,8 @@ fn all_commands() -> fn(Invoke) -> bool {
         sftp_file_system_operation_commands::rename_directory_sftp,
         sftp_file_system_operation_commands::copy_directory_sftp,
         sftp_file_system_operation_commands::move_directory_sftp,
+        sftp_file_system_operation_commands::get_sftp_permissions,
+        sftp_file_system_operation_commands::set_sftp_permissions,
         sftp_file_system_operation_commands::build_preview_sftp,
         sftp_file_system_operation_commands::download_and_open_sftp_file,
         sftp_file_system_operation_commands::cleanup_sftp_temp_files,

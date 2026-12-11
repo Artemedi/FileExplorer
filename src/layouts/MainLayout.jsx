@@ -25,6 +25,7 @@ import { useTranslation } from '../i18n';
 // Additional Components
 import CreateFileButton from '../components/explorer/CreateFileButton';
 import RenameModal from '../components/common/RenameModal';
+import PermissionsModal from '../components/common/PermissionsModal';
 import Terminal from '../components/terminal/Terminal';
 import ConflictResolutionModal from '../components/common/ConflictResolutionModal';
 import TabManager from '../components/tabs/TabManager';
@@ -58,7 +59,7 @@ import { replaceFileName } from "../utils/pathUtils";
 const MainLayout = () => {
     const { theme, toggleTheme } = useTheme();
     const { isLoading, currentDirData, selectedItems, loadDirectory, loadVolumes, volumes, focusedItem, setFocusedItem, renameItem: fsRenameItem, selectMultiple, clearSelection } = useFileSystem();
-    const { isSftpPath, parseSftpPath, createSftpUrl } = useSftp();
+    const { isSftpPath, parseSftpPath, createSftpUrl, getSftpPermissions, setSftpPermissions } = useSftp();
     const { 
         isOpen: isContextMenuOpen, 
         position, 
@@ -95,6 +96,8 @@ const MainLayout = () => {
     const [isTemplatesOpen, setIsTemplatesOpen] = useState(false);
     const [isRenameModalOpen, setIsRenameModalOpen] = useState(false);
     const [itemToRename, setItemToRename] = useState(null);
+    const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false);
+    const [itemForPermissions, setItemForPermissions] = useState(null);
 
     // Hash Modal states
     const [isHashFileModalOpen, setIsHashFileModalOpen] = useState(false);
@@ -499,6 +502,13 @@ const MainLayout = () => {
             }
         };
 
+        const handleOpenPermissionsModal = (e) => {
+            if (e.detail && e.detail.item && typeof e.detail.item === 'object') {
+                setItemForPermissions(e.detail.item);
+                setIsPermissionsModalOpen(true);
+            }
+        };
+
         // Improved hash event handlers with debug information
         /**
          * Handler for opening hash file modal
@@ -549,6 +559,7 @@ const MainLayout = () => {
     document.addEventListener('open-settings', handleOpenSettings);
     document.addEventListener('toggle-terminal', handleToggleTerminal);
     document.addEventListener('open-rename-modal', handleOpenRenameModal);
+    document.addEventListener('open-permissions-modal', handleOpenPermissionsModal);
     document.addEventListener('open-hash-file-modal', handleOpenHashFileModal);
     document.addEventListener('open-hash-compare-modal', handleOpenHashCompareModal);
     document.addEventListener('open-hash-display-modal', handleOpenHashDisplayModal);
@@ -608,6 +619,7 @@ const MainLayout = () => {
             document.removeEventListener('open-settings', handleOpenSettings);
             document.removeEventListener('toggle-terminal', handleToggleTerminal);
             document.removeEventListener('open-rename-modal', handleOpenRenameModal);
+            document.removeEventListener('open-permissions-modal', handleOpenPermissionsModal);
             document.removeEventListener('open-hash-file-modal', handleOpenHashFileModal);
             document.removeEventListener('open-hash-compare-modal', handleOpenHashCompareModal);
             document.removeEventListener('open-hash-display-modal', handleOpenHashDisplayModal);
@@ -1412,6 +1424,23 @@ const MainLayout = () => {
                 onClose={() => setIsRenameModalOpen(false)}
                 item={itemToRename}
                 onRename={handleRename}
+            />
+
+            <PermissionsModal
+                isOpen={isPermissionsModalOpen}
+                onClose={() => {
+                    setIsPermissionsModalOpen(false);
+                    setItemForPermissions(null);
+                }}
+                item={itemForPermissions}
+                onLoadPermissions={getSftpPermissions}
+                onSavePermissions={async (targetItem, modeOctal) => {
+                    const ok = await setSftpPermissions(targetItem.path, modeOctal);
+                    if (ok && currentPathRef.current) {
+                        await loadDirectory(currentPathRef.current);
+                    }
+                    return ok;
+                }}
             />
 
             {/* Hash Modals - with debug info */}

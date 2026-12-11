@@ -482,4 +482,53 @@ describe('SftpProvider (BUG-007, BUG-026, TP-FE-STATE-01, TP-FE-STATE-06, TP-IPC
         expect(mockInvoke).toHaveBeenNthCalledWith(1, 'copy_file_sftp', expect.any(Object));
         expect(mockInvoke).toHaveBeenNthCalledWith(2, 'copy_directory_sftp', expect.any(Object));
     });
+
+    test('setSftpPermissions and copySftpItem fall back to ssh_sudo_exec on permission denied', async () => {
+        const connections = [
+            { name: 'prod', host: 'sftp.example.com', port: 22, username: 'alice' }
+        ];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+
+        mockInvoke
+            .mockRejectedValueOnce(new Error('[SFTP(3)] permission denied'))
+            .mockResolvedValueOnce('');
+        mockShowPasswordPrompt.mockResolvedValueOnce('sudo-secret');
+
+        const { getApi } = renderSftpHarness();
+        await waitFor(() => {
+            expect(getApi().sftpConnections).toHaveLength(1);
+        });
+
+        let chmodOk;
+        await act(async () => {
+            chmodOk = await getApi().setSftpPermissions('sftp:prod:/var/log/app.log', '644');
+        });
+        expect(chmodOk).toBe(true);
+        expect(mockInvoke).toHaveBeenNthCalledWith(1, 'set_sftp_permissions', expect.objectContaining({
+            path: '/var/log/app.log',
+            mode: 0o644
+        }));
+        expect(mockInvoke).toHaveBeenNthCalledWith(2, 'ssh_sudo_exec', expect.objectContaining({
+            operation: 'chmod',
+            path: '/var/log/app.log',
+            targetPath: '0644'
+        }));
+
+        mockInvoke.mockReset();
+        mockInvoke
+            .mockRejectedValueOnce(new Error('[SFTP(3)] permission denied'))
+            .mockResolvedValueOnce('');
+
+        let copyOk;
+        await act(async () => {
+            copyOk = await getApi().copySftpItem('sftp:prod:/var/log/app.log', 'sftp:prod:/tmp/app.log', false);
+        });
+        expect(copyOk).toBe(true);
+        expect(mockInvoke).toHaveBeenNthCalledWith(1, 'copy_file_sftp', expect.any(Object));
+        expect(mockInvoke).toHaveBeenNthCalledWith(2, 'ssh_sudo_exec', expect.objectContaining({
+            operation: 'copy_file',
+            path: '/var/log/app.log',
+            targetPath: '/tmp/app.log'
+        }));
+    });
 });

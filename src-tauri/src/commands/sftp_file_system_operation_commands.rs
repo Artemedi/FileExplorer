@@ -1471,6 +1471,56 @@ fn move_directory_sftp_impl(
 }
 
 #[tauri::command]
+pub async fn get_sftp_permissions(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    path: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+        let stat = sftp.stat(Path::new(&path)).map_err(|e| e.to_string())?;
+        let perm = stat
+            .perm
+            .ok_or_else(|| "SFTP server did not return file permissions".to_string())?;
+        Ok(format!("{:04o}", perm & 0o7777))
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_sftp_permissions(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    path: String,
+    mode: u32,
+) -> Result<String, String> {
+    if mode > 0o7777 {
+        return Err(format!("Invalid permission mode: {mode:o}"));
+    }
+    tokio::task::spawn_blocking(move || {
+        let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+        let stat = FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: Some(mode),
+            atime: None,
+            mtime: None,
+        };
+        sftp.setstat(Path::new(&path), stat)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Permissions updated to {:04o}", mode))
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
+}
+
+#[tauri::command]
 pub async fn move_directory_sftp(
     host: String,
     port: u16,
