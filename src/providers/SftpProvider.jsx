@@ -73,6 +73,7 @@ function isSftpNonFallbackError(error) {
         msg.includes('network') ||
         msg.includes('failed to connect') ||
         msg.includes('invalid sftp port') ||
+        msg.includes('cannot be identical') ||
         msg.includes('cancelled')
     );
 }

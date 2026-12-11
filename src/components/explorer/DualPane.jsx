@@ -101,7 +101,7 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
     const committedPaneRef = useRef('left');
     const paneHasDataRef = useRef({ left: false, right: false });
     const { settings } = useSettings();
-    const { isSftpPath, loadSftpDirectory } = useSftp();
+    const { isSftpPath, loadSftpDirectory, copySftpItem } = useSftp();
     const { t } = useTranslation();
 
     const [activePane, setActivePane] = useState('left');
@@ -453,11 +453,22 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
                     continue;
                 }
 
-                await invoke('copy_file_or_dir', {
-                    sourcePath: item.path,
-                    destinationPath: dest
-                });
-                copied++;
+                const sourceIsSftp = isSftpPath(item.path);
+                const destIsSftp = isSftpPath(dest);
+                if (sourceIsSftp || destIsSftp) {
+                    if (sourceIsSftp && destIsSftp) {
+                        const ok = await copySftpItem(item.path, dest, Boolean(item.isDirectory));
+                        if (ok) copied++;
+                    } else {
+                        showError('Copying between SFTP and local file systems is not yet supported');
+                    }
+                } else {
+                    await invoke('copy_file_or_dir', {
+                        sourcePath: item.path,
+                        destinationPath: dest
+                    });
+                    copied++;
+                }
             } catch (e) {
                 console.error('Copy failed:', e);
                 showError(`${t('common.error')}: ${item.name}`);
@@ -811,6 +822,8 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
                                     e.stopPropagation();
                                     handleGoUp('left');
                                 }}
+                                disabled={!leftPath || isRootPath(leftPath)}
+                                aria-label={t('dualPane.up')}
                                 title={t('dualPane.up')}
                             >
                                 ↑
@@ -903,6 +916,8 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
                                     e.stopPropagation();
                                     handleGoUp('right');
                                 }}
+                                disabled={!rightPath || isRootPath(rightPath)}
+                                aria-label={t('dualPane.up')}
                                 title={t('dualPane.up')}
                             >
                                 ↑

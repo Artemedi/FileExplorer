@@ -1147,10 +1147,18 @@ fn copy_file_sftp_impl(
     source_path: String,
     destination_path: String,
 ) -> Result<String, String> {
-    if source_path.trim() == destination_path.trim() {
+    let src_norm = source_path.trim().trim_end_matches(['/', '\\']);
+    let dst_norm = destination_path.trim().trim_end_matches(['/', '\\']);
+    if !src_norm.is_empty() && src_norm == dst_norm {
         return Err("Source and destination paths cannot be identical".to_string());
     }
     let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+
+    if let Ok(stat) = sftp.stat(Path::new(&source_path)) {
+        if stat.is_dir() {
+            return Err("Source path is a directory, not a file".to_string());
+        }
+    }
 
     let mut source_file = sftp
         .open(Path::new(&source_path))

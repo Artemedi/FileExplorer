@@ -446,4 +446,40 @@ describe('SftpProvider (BUG-007, BUG-026, TP-FE-STATE-01, TP-FE-STATE-06, TP-IPC
         expect(mockInvoke).toHaveBeenCalledTimes(1);
         expect(mockInvoke).toHaveBeenCalledWith('delete_file_sftp', expect.any(Object));
     });
+
+    test('copySftpItem skips directory fallback on identical paths and falls back when source is a directory', async () => {
+        const connections = [
+            { name: 'prod', host: 'sftp.example.com', port: 22, username: 'alice' }
+        ];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+
+        mockInvoke.mockRejectedValueOnce(new Error('Source and destination paths cannot be identical'));
+
+        const { getApi } = renderSftpHarness();
+        await waitFor(() => {
+            expect(getApi().sftpConnections).toHaveLength(1);
+        });
+
+        let sameResult;
+        await act(async () => {
+            sameResult = await getApi().copySftpItem('sftp:prod:/dir/file.txt', 'sftp:prod:/dir/file.txt');
+        });
+        expect(sameResult).toBe(false);
+        expect(mockInvoke).toHaveBeenCalledTimes(1);
+        expect(mockInvoke).toHaveBeenCalledWith('copy_file_sftp', expect.any(Object));
+
+        mockInvoke.mockReset();
+        mockInvoke
+            .mockRejectedValueOnce(new Error('Source path is a directory, not a file'))
+            .mockResolvedValueOnce('Directory copied');
+
+        let dirResult;
+        await act(async () => {
+            dirResult = await getApi().copySftpItem('sftp:prod:/dir/sub', 'sftp:prod:/dir/sub_copy');
+        });
+        expect(dirResult).toBe(true);
+        expect(mockInvoke).toHaveBeenCalledTimes(2);
+        expect(mockInvoke).toHaveBeenNthCalledWith(1, 'copy_file_sftp', expect.any(Object));
+        expect(mockInvoke).toHaveBeenNthCalledWith(2, 'copy_directory_sftp', expect.any(Object));
+    });
 });
