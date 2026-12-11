@@ -2,6 +2,7 @@ import React, { createContext, useContext, useState, useCallback, useRef } from 
 import { invoke } from '@tauri-apps/api/core';
 import { showConfirm, showError, showPasswordPrompt, showSuccess } from '../utils/NotificationSystem';
 import { parseSudoFindOutput } from '../utils/sftpSudoParser';
+import { clientLogger } from '../utils/clientLogger';
 
 const SFTP_CONNECTIONS_STORAGE_KEY = 'fileExplorerSftpConnections';
 const HOST_KEY_UNTRUSTED_PREFIX = 'HOST_KEY_UNTRUSTED:';
@@ -464,6 +465,13 @@ export default function SftpProvider({ children }) {
             if (options?.isCurrent?.() === false) return null;
             const dirData = JSON.parse(result);
 
+            const resolvedBase =
+                (sftpPath === '.' || sftpPath === '~') &&
+                typeof dirData.sftp_directory === 'string' &&
+                dirData.sftp_directory.startsWith('/')
+                    ? dirData.sftp_directory.replace(/\/+$/, '')
+                    : null;
+
             const mapEntries = (items, isDirectory) => {
                 const mapped = [];
                 for (const rawItem of items || []) {
@@ -471,7 +479,10 @@ export default function SftpProvider({ children }) {
                     const normalized = normalizeSftpEntryPath(rawPath);
                     if (isDotEntry(normalized)) continue;
 
-                    const fullPath = normalized.startsWith('./') ? normalized.substring(2) : normalized;
+                    const strippedPath = normalized.startsWith('./') ? normalized.substring(2) : normalized;
+                    const fullPath = !strippedPath.startsWith('/') && resolvedBase
+                        ? `${resolvedBase}/${strippedPath}`
+                        : strippedPath;
                     const trimmedFull = fullPath.replace(/\/+$/, '');
                     const name = trimmedFull.split('/').pop() || trimmedFull;
                     const sizeBytes = typeof rawItem === 'object' && rawItem !== null
@@ -509,13 +520,20 @@ export default function SftpProvider({ children }) {
                 return mapped;
             };
 
+            const dirList = Array.isArray(dirData.directory_entries) && dirData.directory_entries.length > 0
+                ? dirData.directory_entries
+                : dirData.directories;
+            const fileList = Array.isArray(dirData.file_entries) && dirData.file_entries.length > 0
+                ? dirData.file_entries
+                : dirData.files;
+
             const transformedData = {
                 directory: createSftpUrl(connection, remotePath),
                 resolved_path: (typeof dirData.sftp_directory === 'string' && dirData.sftp_directory.startsWith('/'))
                     ? dirData.sftp_directory
                     : undefined,
-                directories: mapEntries(dirData.directories, true),
-                files: mapEntries(dirData.files, false)
+                directories: mapEntries(dirList, true),
+                files: mapEntries(fileList, false)
             };
 
             // Update active SFTP state only for the current directory request.
@@ -853,10 +871,35 @@ export default function SftpProvider({ children }) {
                 path: parsed.remotePath
             });
         } catch (error) {
+            if (isPermissionDeniedError(error)) {
+                try {
+                    const outcome = await executeWithSudoPassword(
+                        parsed.connection,
+                        `Permission denied for "${parsed.remotePath}".\nEnter sudo password to inspect permissions on ${parsed.connection.host}:`,
+                        (sudoPassword) =>
+                            invokeSftp('ssh_sudo_exec', parsed.connection, {
+                                sudoPassword,
+                                operation: 'stat_mode',
+                                path: parsed.remotePath,
+                                targetPath: null,
+                                content: null
+                            })
+                    );
+                    if (!outcome.cancelled && typeof outcome.result === 'string') {
+                        const mode = outcome.result.trim();
+                        if (/^[0-7]{3,4}$/.test(mode)) {
+                            return mode.padStart(4, '0');
+                        }
+                    }
+                } catch (sudoErr) {
+                    clientLogger.warn('sftp.permissions', `sudo stat_mode failed for ${parsed.remotePath}: ${getErrorMessage(sudoErr)}`);
+                }
+            }
             console.error('Failed to get SFTP permissions:', getErrorMessage(error));
+            clientLogger.warn('sftp.permissions', `getSftpPermissions failed for ${parsed.remotePath}: ${getErrorMessage(error)}`);
             return null;
         }
-    }, [parseSftpPath, invokeSftp]);
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword]);
 
     const setSftpPermissions = useCallback(async (sftpPath, modeOctal) => {
         const parsed = parseSftpPath(sftpPath);
@@ -908,15 +951,43 @@ export default function SftpProvider({ children }) {
                 ...(typeof isDirectory === 'boolean' ? { isDirectory } : {})
             };
             await invokeSftp('download_sftp_item', sourceParsed.connection, payload);
+            clientLogger.info('sftp.download', `Downloaded ${sourceParsed.remotePath} -> ${localPath}`);
             showSuccess('Item copied from SFTP successfully');
             return true;
         } catch (error) {
+            if (isPermissionDeniedError(error) && isDirectory !== true) {
+                try {
+                    const outcome = await executeWithSudoPassword(
+                        sourceParsed.connection,
+                        `Permission denied for "${sourceParsed.remotePath}".\nEnter sudo password to copy file from ${sourceParsed.connection.host}:`,
+                        (sudoPassword) =>
+                            invokeSftp('ssh_sudo_download_file', sourceParsed.connection, {
+                                sudoPassword,
+                                remotePath: sourceParsed.remotePath,
+                                localPath
+                            })
+                    );
+                    if (!outcome.cancelled) {
+                        clientLogger.info('sftp.download', `Downloaded with sudo ${sourceParsed.remotePath} -> ${localPath}`);
+                        showSuccess('Item copied from SFTP with sudo');
+                        return true;
+                    }
+                    return false;
+                } catch (sudoErr) {
+                    const sudoMsg = getErrorMessage(sudoErr);
+                    console.error('Failed to download SFTP item with sudo:', sudoMsg);
+                    clientLogger.error('sftp.download', `sudo download failed for ${sourceParsed.remotePath}: ${sudoMsg}`);
+                    showError(`Failed to copy item from SFTP with sudo: ${sudoMsg}`);
+                    return false;
+                }
+            }
             const errMsg = getErrorMessage(error);
             console.error('Failed to download SFTP item:', errMsg);
+            clientLogger.error('sftp.download', `download failed for ${sourceParsed.remotePath}: ${errMsg}`);
             showError(`Failed to copy item from SFTP: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp]);
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword]);
 
     const uploadSftpItem = useCallback(async (localPath, sftpPath, isDirectory) => {
         const targetParsed = parseSftpPath(sftpPath);

@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.22] - 2026-12-11
+
+### Fixed & Improved
+- **SFTP Directory Metadata & Absolute Path Resolution:**
+  - Populated `size_in_bytes`, `last_modified`, and `is_symlink` on SFTP directory listings (`file_entries` / `directory_entries` in `load_dir_impl`) instead of showing `0 Bytes` and `Unknown`.
+  - Resolved relative child SFTP entries (e.g. under `.`) against `sftp_directory` (`realpath`) so child paths carry full POSIX paths.
+- **Terminal Sync Relative Path Handling:**
+  - Fixed Explorer → Terminal `cd` sync for relative SFTP paths (resolving against `$HOME` or `~/` instead of prepending `/`).
+- **Sudo Fallback for SFTP Permissions Inspection & Download:**
+  - Added `sudo` `stat_mode` fallback to `getSftpPermissions` so `PermissionsModal` shows actual permissions inside `sudo`-only directories.
+  - Added streaming `ssh_sudo_download_file` fallback to `downloadSftpItem` so copying files from `sudo`-protected SFTP directories succeeds.
+- **Client Logging Protocol:**
+  - Added `log_client_event` / `get_log_file_path` backend commands, `clientLogger.js` frontend logging bridge, and an `Open Client Log` button in `Settings → Advanced`.
+
 ## [0.2.21] - 2026-12-11
 
 ### Fixed & Improved

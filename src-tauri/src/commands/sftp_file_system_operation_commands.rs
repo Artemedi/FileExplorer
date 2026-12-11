@@ -1,7 +1,7 @@
 use crate::commands::preview_commands::PreviewPayload;
 use crate::constants::get_app_base_dir;
 use crate::log_info;
-use crate::models::SFTPDirectory;
+use crate::models::{SFTPDirectory, SftpEntry};
 use base64::Engine;
 use sha2::{Digest, Sha256};
 use socket2::{SockRef, TcpKeepalive};
@@ -962,6 +962,8 @@ fn load_dir_impl(
 
     let mut files = Vec::new();
     let mut directories = Vec::new();
+    let mut file_entries = Vec::new();
+    let mut directory_entries = Vec::new();
 
     for (path, stat) in entries {
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
@@ -973,10 +975,32 @@ fn load_dir_impl(
             continue;
         };
         let normalized = raw_str.replace('\\', "/");
+        let is_symlink = is_sftp_symlink(&stat);
+        let size_in_bytes = stat.size.unwrap_or(0);
+        let last_modified = stat.mtime.and_then(|ts| {
+            chrono::DateTime::from_timestamp(ts as i64, 0).map(|dt| {
+                dt.with_timezone(&chrono::Local)
+                    .format("%Y-%m-%d %H:%M:%S")
+                    .to_string()
+            })
+        });
+
         if stat.is_dir() {
-            directories.push(normalized);
-        } else if stat.is_file() {
-            files.push(normalized);
+            directories.push(normalized.clone());
+            directory_entries.push(SftpEntry {
+                path: normalized,
+                size_in_bytes,
+                last_modified,
+                is_symlink,
+            });
+        } else if stat.is_file() || is_symlink {
+            files.push(normalized.clone());
+            file_entries.push(SftpEntry {
+                path: normalized,
+                size_in_bytes,
+                last_modified,
+                is_symlink,
+            });
         }
     }
 
@@ -993,6 +1017,8 @@ fn load_dir_impl(
         sftp_directory: resolved_dir,
         files,
         directories,
+        file_entries,
+        directory_entries,
     };
 
     serde_json::to_string(&sftp_directory).map_err(|e| e.to_string())

@@ -126,6 +126,9 @@ pub fn build_sudo_operation_command(
             Ok(format!("chmod -- {mode_raw} {safe_path}"))
         }
         "read_file" => Ok(format!("cat -- {safe_path}")),
+        "stat_mode" => Ok(format!(
+            "stat -c '%a' -- {safe_path} 2>/dev/null || stat -f '%Lp' -- {safe_path}"
+        )),
         "write_file" => Ok(format!("tee -- {safe_path} >/dev/null")),
         "list_dir" => Ok(format!(
             "find -- {safe_path} -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\0'"
@@ -275,6 +278,96 @@ pub async fn ssh_sudo_exec(
     })
     .await
     .map_err(|e| format!("SSH sudo task join error: {e}"))?
+}
+
+#[allow(clippy::too_many_arguments)]
+#[tauri::command]
+pub async fn ssh_sudo_download_file(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    sudo_password: String,
+    remote_path: String,
+    local_path: String,
+    auth_type: Option<String>,
+    private_key_path: Option<String>,
+    certificate_path: Option<String>,
+    compression_mode: Option<String>,
+) -> Result<String, String> {
+    let sudo_secret = ZeroizingString::new(sudo_password);
+    if sudo_secret.is_empty() {
+        return Err("sudo password cannot be empty".to_string());
+    }
+    let inner_cmd = build_sudo_operation_command("read_file", &remote_path, None)?;
+    let overrides = SshAuthOptions {
+        auth_type,
+        private_key_path,
+        certificate_path,
+        compression_mode,
+    };
+
+    tokio::task::spawn_blocking(move || {
+        let local = std::path::Path::new(&local_path);
+        if let Some(parent) = local.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let options = resolve_ssh_profile(&host, port, &username, overrides);
+        let session =
+            connect_authenticated_ssh_session(&host, port, &username, password, &options, false)?;
+        let mut channel = session.channel_session().map_err(|e| e.to_string())?;
+
+        let sudo_cmd = format!("sudo -S -p '' {inner_cmd}");
+        channel.exec(&sudo_cmd).map_err(|e| e.to_string())?;
+        channel
+            .write_all(sudo_secret.as_str().as_bytes())
+            .and_then(|_| channel.write_all(b"\n"))
+            .map_err(|e| format!("Failed to send sudo password to stdin: {e}"))?;
+        let _ = channel.flush();
+        let _ = channel.send_eof();
+
+        let mut out_file = std::fs::File::create(local).map_err(|e| e.to_string())?;
+        let mut buf = [0u8; 65536];
+        let copy_res: Result<(), String> = (|| {
+            loop {
+                let n = channel.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                out_file.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+            }
+            out_file.flush().map_err(|e| e.to_string())?;
+            Ok(())
+        })();
+
+        let stderr = read_channel_stream_capped(channel.stderr(), MAX_SSH_COMMAND_OUTPUT_BYTES)
+            .unwrap_or_default();
+        let _ = channel.wait_close();
+        let exit_code = channel.exit_status().unwrap_or(-1);
+
+        if let Err(err) = copy_res {
+            let _ = std::fs::remove_file(local);
+            return Err(err);
+        }
+        if exit_code != 0 {
+            let _ = std::fs::remove_file(local);
+            let detail = if stderr.trim().is_empty() {
+                format!("sudo download failed with exit code {exit_code}")
+            } else {
+                stderr.trim().to_string()
+            };
+            return Err(detail);
+        }
+
+        Ok(format!(
+            "Downloaded {remote_path} to {local_path} with sudo"
+        ))
+    })
+    .await
+    .map_err(|e| format!("SSH sudo download task join error: {e}"))?
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -795,6 +888,10 @@ mod tests {
         assert_eq!(
             build_sudo_operation_command("chmod", "/var/log/app.log", Some("0644")).unwrap(),
             "chmod -- 0644 '/var/log/app.log'"
+        );
+        assert_eq!(
+            build_sudo_operation_command("stat_mode", "/var/log/app.log", None).unwrap(),
+            "stat -c '%a' -- '/var/log/app.log' 2>/dev/null || stat -f '%Lp' -- '/var/log/app.log'"
         );
         assert_eq!(
             build_sudo_operation_command("copy_file", "/var/log/app.log", Some("/tmp/app.log"))

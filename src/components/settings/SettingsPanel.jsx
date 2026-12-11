@@ -653,6 +653,30 @@ const SettingsPanel = ({ isOpen, onClose }) => {
                 </div>
             </div>
 
+            <div className="settings-section">
+                <h3>Client Diagnostics &amp; Logs</h3>
+                <div className="form-group">
+                    <Button
+                        variant="secondary"
+                        onClick={async () => {
+                            try {
+                                const logPath = await invoke('get_log_file_path');
+                                if (logPath) {
+                                    await invoke('open_in_default_app', { path: logPath });
+                                }
+                            } catch (err) {
+                                showError(`Failed to open client log: ${err?.message || err}`);
+                            }
+                        }}
+                    >
+                        Open Client Log
+                    </Button>
+                    <div className="input-hint">
+                        Opens the Explr client &amp; backend log file for troubleshooting SFTP, SSH, and file transfers.
+                    </div>
+                </div>
+            </div>
+
             <div className="settings-section danger-zone">
                 <h3>Danger Zone</h3>
                 <p>These actions cannot be undone.</p>

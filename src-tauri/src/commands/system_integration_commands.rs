@@ -511,6 +511,30 @@ pub fn set_context_menu_enabled(enable: bool) -> Result<(), String> {
     }
 }
 
+#[tauri::command]
+pub fn log_client_event(level: String, source: String, message: String) {
+    let lvl = match level.trim().to_ascii_lowercase().as_str() {
+        "warn" | "warning" => crate::state::logging::LogLevel::Warn,
+        "error" | "err" => crate::state::logging::LogLevel::Error,
+        "critical" => crate::state::logging::LogLevel::Critical,
+        _ => crate::state::logging::LogLevel::Info,
+    };
+    let clean_source = source.trim();
+    let formatted = if clean_source.is_empty() {
+        message
+    } else {
+        format!("[{clean_source}] {message}")
+    };
+    crate::state::logging::Logger::global().log(lvl, "client", clean_source, &formatted, 0);
+}
+
+#[tauri::command]
+pub fn get_log_file_path() -> String {
+    crate::constants::LOG_FILE_ABS_PATH
+        .to_string_lossy()
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

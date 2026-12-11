@@ -20,6 +20,6 @@ pub mod logging_level;
 pub mod ranking_config;
 pub mod search_engine_config;
 mod sftp_directory;
-pub use sftp_directory::SFTPDirectory;
+pub use sftp_directory::{SFTPDirectory, SftpEntry};
 
 pub use logging_level::LoggingLevel;

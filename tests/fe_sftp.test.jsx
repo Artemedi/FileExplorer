@@ -609,4 +609,88 @@ describe('SftpProvider (BUG-007, BUG-026, TP-FE-STATE-01, TP-FE-STATE-06, TP-IPC
             );
         });
     });
+
+    test('navigateToSftpConnection resolves relative entries against sftp_directory and maps file_entries metadata', async () => {
+        const connections = [
+            { name: 'prod', host: 'sftp.example.com', port: 22, username: 'alice' }
+        ];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+
+        mockInvoke.mockImplementation(async (cmd) => {
+            if (cmd === 'load_dir') {
+                return JSON.stringify({
+                    sftp_directory: '/home/alice',
+                    files: ['./app.log'],
+                    directories: ['./MetricScan'],
+                    file_entries: [
+                        { path: './app.log', size_in_bytes: 4096, last_modified: '2026-12-11 10:00:00', is_symlink: false }
+                    ],
+                    directory_entries: [
+                        { path: './MetricScan', size_in_bytes: 4096, last_modified: '2026-12-11 09:30:00', is_symlink: false }
+                    ]
+                });
+            }
+            return null;
+        });
+
+        const { getApi } = renderSftpHarness();
+        await waitFor(() => {
+            expect(getApi().sftpConnections).toHaveLength(1);
+        });
+
+        let loaded;
+        await act(async () => {
+            loaded = await getApi().loadSftpDirectory('sftp:prod:.');
+        });
+
+        expect(loaded.resolved_path).toBe('/home/alice');
+        expect(loaded.directories[0].path).toBe('sftp:prod:/home/alice/MetricScan');
+        expect(loaded.files[0]).toEqual(expect.objectContaining({
+            name: 'app.log',
+            path: 'sftp:prod:/home/alice/app.log',
+            size_in_bytes: 4096,
+            last_modified: '2026-12-11 10:00:00'
+        }));
+    });
+
+    test('getSftpPermissions and downloadSftpItem fall back to sudo on permission denied', async () => {
+        const connections = [
+            { name: 'prod', host: 'sftp.example.com', port: 22, username: 'alice' }
+        ];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+
+        mockInvoke.mockImplementation(async (cmd) => {
+            if (cmd === 'get_sftp_permissions') throw new Error('[SFTP(3)] permission denied');
+            if (cmd === 'ssh_sudo_exec') return '777\n';
+            if (cmd === 'download_sftp_item') throw new Error('[SFTP(3)] permission denied');
+            if (cmd === 'ssh_sudo_download_file') return 'Downloaded with sudo';
+            return null;
+        });
+        mockShowPasswordPrompt.mockResolvedValueOnce('sudo-secret');
+
+        const { getApi } = renderSftpHarness();
+        await waitFor(() => {
+            expect(getApi().sftpConnections).toHaveLength(1);
+        });
+
+        let perm;
+        await act(async () => {
+            perm = await getApi().getSftpPermissions('sftp:prod:/srv/pg_data/log/pg.log');
+        });
+        expect(perm).toBe('0777');
+        expect(mockInvoke).toHaveBeenCalledWith('ssh_sudo_exec', expect.objectContaining({
+            operation: 'stat_mode',
+            path: '/srv/pg_data/log/pg.log'
+        }));
+
+        let dlOk;
+        await act(async () => {
+            dlOk = await getApi().downloadSftpItem('sftp:prod:/srv/pg_data/log/pg.log', 'C:\\Temp\\pg.log', false);
+        });
+        expect(dlOk).toBe(true);
+        expect(mockInvoke).toHaveBeenCalledWith('ssh_sudo_download_file', expect.objectContaining({
+            remotePath: '/srv/pg_data/log/pg.log',
+            localPath: 'C:\\Temp\\pg.log'
+        }));
+    });
 });

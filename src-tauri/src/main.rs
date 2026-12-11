@@ -116,6 +116,7 @@ fn all_commands() -> fn(Invoke) -> bool {
         // SSH terminal, sudo, and compression commands
         ssh_commands::ssh_execute_command,
         ssh_commands::ssh_sudo_exec,
+        ssh_commands::ssh_sudo_download_file,
         ssh_commands::ssh_probe_zstd,
         ssh_commands::ssh_start_pty,
         ssh_commands::ssh_write_pty,
@@ -142,6 +143,8 @@ fn all_commands() -> fn(Invoke) -> bool {
         system_integration_commands::set_default_file_manager,
         system_integration_commands::is_context_menu_enabled,
         system_integration_commands::set_context_menu_enabled,
+        system_integration_commands::log_client_event,
+        system_integration_commands::get_log_file_path,
         // System clipboard commands
         clipboard_commands::clipboard_set_files,
         clipboard_commands::clipboard_get_files,

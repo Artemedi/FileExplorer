@@ -5,6 +5,7 @@ import { useHistory } from '../../providers/HistoryProvider';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useSettings } from '../../providers/SettingsProvider';
 import { useSftp } from '../../providers/SftpProvider';
+import { clientLogger } from '../../utils/clientLogger';
 import Icon from '../common/Icon';
 import { ExplorerTabsContext } from '../tabs/TabManager';
 import XtermSshView from './XtermSshView';
@@ -1009,12 +1010,27 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
                 !explorerCdRef.current.has(sid) &&
                 !manualHookRequestsRef.current.has(sid) && canInjectShellInput(sid)
             ) {
-                const resolvedHome = rawTarget === '.'
-                    ? (sshHomeDirRef.current.get(existingTab.id) || null)
-                    : null;
-                const normalizedTarget = rawTarget === '.'
-                    ? (resolvedHome ? normalizeRemotePosixPath(resolvedHome) : '~')
-                    : normalizeRemotePosixPath(rawTarget);
+                const tabHome = sshHomeDirRef.current.get(existingTab.id) || null;
+                let normalizedTarget;
+                let cmd;
+                if (rawTarget === '.' || rawTarget === '~') {
+                    normalizedTarget = tabHome ? normalizeRemotePosixPath(tabHome) : '~';
+                    cmd = normalizedTarget === '~'
+                        ? ' cd\n'
+                        : ' cd -- ' + escapePosixSingleQuote(normalizedTarget) + '\n';
+                } else if (!rawTarget.startsWith('/')) {
+                    const rel = rawTarget.replace(/^\.\//, '').replace(/^\/+/, '');
+                    if (tabHome) {
+                        normalizedTarget = normalizeRemotePosixPath(`${tabHome.replace(/\/+$/, '')}/${rel}`);
+                        cmd = ' cd -- ' + escapePosixSingleQuote(normalizedTarget) + '\n';
+                    } else {
+                        normalizedTarget = `~/${rel}`;
+                        cmd = ' cd -- ~/' + escapePosixSingleQuote(rel) + '\n';
+                    }
+                } else {
+                    normalizedTarget = normalizeRemotePosixPath(rawTarget);
+                    cmd = ' cd -- ' + escapePosixSingleQuote(normalizedTarget) + '\n';
+                }
                 const currentPtyDir = existingTab.sshWorkingDir && existingTab.sshWorkingDir !== '.'
                     ? normalizeRemotePosixPath(existingTab.sshWorkingDir)
                     : null;
@@ -1022,9 +1038,7 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
                     const pending = { target: normalizedTarget };
                     explorerCdRef.current.set(sid, pending);
                     shellIdleRef.current.set(sid, false);
-                    const cmd = normalizedTarget === '~'
-                        ? ' cd\n'
-                        : ' cd -- ' + escapePosixSingleQuote(normalizedTarget) + '\n';
+                    clientLogger.info('terminal.sync', `Explorer -> Terminal cd: ${normalizedTarget}`);
                     writePty(sid, cmd).then((accepted) => {
                         if (!accepted && explorerCdRef.current.get(sid) === pending) {
                             explorerCdRef.current.delete(sid);
