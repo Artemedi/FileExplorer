@@ -693,4 +693,75 @@ describe('SftpProvider (BUG-007, BUG-026, TP-FE-STATE-01, TP-FE-STATE-06, TP-IPC
             localPath: 'C:\\Temp\\pg.log'
         }));
     });
+
+    test('HOST_KEY_MISMATCH: prompts user to trust changed host key, updates trust, and retries load_dir', async () => {
+        const connections = [
+            { name: 'xo', host: '192.168.20.193', port: 22, username: 'vc' }
+        ];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+
+        mockInvoke
+            .mockRejectedValueOnce(
+                'HOST_KEY_MISMATCH:Host key for 192.168.20.193:22 changed (expected SHA256:oldkey, got SHA256:newkey)'
+            )
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(JSON.stringify({
+                sftp_directory: '/home/vc',
+                files: [],
+                directories: []
+            }));
+        mockShowConfirm.mockResolvedValueOnce(true);
+
+        const { getApi } = renderSftpHarness();
+        await waitFor(() => {
+            expect(getApi().sftpConnections).toHaveLength(1);
+        });
+
+        let loaded;
+        await act(async () => {
+            loaded = await getApi().loadSftpDirectory('sftp:xo:.');
+        });
+
+        expect(loaded).not.toBeNull();
+        expect(mockShowConfirm).toHaveBeenCalledWith(
+            expect.stringContaining('CHANGED'),
+            'Changed SSH Host Key'
+        );
+        expect(mockInvoke).toHaveBeenCalledWith('trust_sftp_host_key', {
+            host: '192.168.20.193',
+            port: 22,
+            expectedFingerprint: 'SHA256:newkey'
+        });
+    });
+
+    test('AddSftpConnectionView Test Connection handles HOST_KEY_MISMATCH and retries', async () => {
+        mockInvoke
+            .mockRejectedValueOnce(
+                'HOST_KEY_MISMATCH:Host key for 192.168.20.193:22 changed (expected SHA256:oldkey, got SHA256:newkey)'
+            )
+            .mockResolvedValueOnce(null)
+            .mockResolvedValueOnce(JSON.stringify({ sftp_directory: '/home/vc', files: [], directories: [] }));
+        mockShowConfirm.mockResolvedValueOnce(true);
+
+        render(
+            <AddSftpConnectionView
+                isOpen={true}
+                onClose={vi.fn()}
+                onAdd={vi.fn()}
+                existingConnections={[]}
+            />
+        );
+
+        fireEvent.change(screen.getByLabelText('IP / Host'), { target: { value: '192.168.20.193' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Test Connection' }));
+
+        await waitFor(() => {
+            expect(screen.getByText('Connection successful!')).toBeInTheDocument();
+        });
+        expect(mockInvoke).toHaveBeenCalledWith('trust_sftp_host_key', {
+            host: '192.168.20.193',
+            port: 22,
+            expectedFingerprint: 'SHA256:newkey'
+        });
+    });
 });

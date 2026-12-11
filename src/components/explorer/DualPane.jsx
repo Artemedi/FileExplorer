@@ -87,7 +87,7 @@ const computeDirectoryDiff = (leftData, rightData, caseInsensitive = true) => {
 /**
  * DualPane component for side-by-side directory browsing and fast file transfers.
  */
-const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, onClose }) => {
+const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', onColumnsChange, onClose }) => {
     const { volumes, openFile, loadDirectory, currentDirData, getLoadedDirectoryPath, getDirectoryRequestId } = useFileSystem();
     const { currentPath } = useHistory();
     const explorerTabs = useContext(ExplorerTabsContext);
@@ -664,23 +664,37 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
         [compareActive, leftDirData, rightDirData, isSftpCompare]
     );
 
-    const displayedLeftData = useMemo(() => {
-        if (!compareActive || !showDiffOnly || !leftDirData || !diffResult) return leftDirData;
+    const filterBySearch = useCallback((data) => {
+        const needle = (searchQuery || '').trim().toLowerCase();
+        if (!data || !needle) return data;
         return {
-            ...leftDirData,
-            directories: (leftDirData.directories || []).filter(d => diffResult.leftDiffPaths.has(d.path)),
-            files: (leftDirData.files || []).filter(f => diffResult.leftDiffPaths.has(f.path)),
+            ...data,
+            directories: (data.directories || []).filter(d => (d.name || '').toLowerCase().includes(needle)),
+            files: (data.files || []).filter(f => (f.name || '').toLowerCase().includes(needle)),
         };
-    }, [compareActive, showDiffOnly, leftDirData, diffResult]);
+    }, [searchQuery]);
+
+    const displayedLeftData = useMemo(() => {
+        const base = (!compareActive || !showDiffOnly || !leftDirData || !diffResult)
+            ? leftDirData
+            : {
+                ...leftDirData,
+                directories: (leftDirData.directories || []).filter(d => diffResult.leftDiffPaths.has(d.path)),
+                files: (leftDirData.files || []).filter(f => diffResult.leftDiffPaths.has(f.path)),
+            };
+        return filterBySearch(base);
+    }, [compareActive, showDiffOnly, leftDirData, diffResult, filterBySearch]);
 
     const displayedRightData = useMemo(() => {
-        if (!compareActive || !showDiffOnly || !rightDirData || !diffResult) return rightDirData;
-        return {
-            ...rightDirData,
-            directories: (rightDirData.directories || []).filter(d => diffResult.rightDiffPaths.has(d.path)),
-            files: (rightDirData.files || []).filter(f => diffResult.rightDiffPaths.has(f.path)),
-        };
-    }, [compareActive, showDiffOnly, rightDirData, diffResult]);
+        const base = (!compareActive || !showDiffOnly || !rightDirData || !diffResult)
+            ? rightDirData
+            : {
+                ...rightDirData,
+                directories: (rightDirData.directories || []).filter(d => diffResult.rightDiffPaths.has(d.path)),
+                files: (rightDirData.files || []).filter(f => diffResult.rightDiffPaths.has(f.path)),
+            };
+        return filterBySearch(base);
+    }, [compareActive, showDiffOnly, rightDirData, diffResult, filterBySearch]);
 
     const handleToggleCompare = useCallback(() => {
         if (compareActive) {

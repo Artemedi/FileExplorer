@@ -4,6 +4,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import Modal from '../common/Modal';
 import Button from '../common/Button';
+import { handleHostKeyChallenge } from '../../providers/SftpProvider';
 
 /**
  * Parses and validates an SFTP port string/number in [1, 65535].
@@ -104,7 +105,7 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections, in
 		setError(null);
 		try {
 			const effectiveUsername = authType === 'guest' ? '' : username.trim();
-			await invoke('load_dir', {
+			const loadDirPayload = {
 				host: host.trim(),
 				port: portNum,
 				username: effectiveUsername,
@@ -114,7 +115,16 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections, in
 				privateKeyPath: privateKeyPath.trim() || null,
 				certificatePath: certificatePath.trim() || null,
 				compressionMode
-			});
+			};
+			try {
+				await invoke('load_dir', loadDirPayload);
+			} catch (connErr) {
+				const trusted = await handleHostKeyChallenge(connErr, host.trim(), portNum);
+				if (!trusted) {
+					throw connErr;
+				}
+				await invoke('load_dir', loadDirPayload);
+			}
 			setTestResult('Connection successful!');
 		} catch (e) {
 			setTestResult(null);

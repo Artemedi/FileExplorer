@@ -1,5 +1,15 @@
 # Changelog
 
+## [0.2.23] - 2026-12-11
+
+### Fixed & Improved
+- **SSH Host Key Mismatch Recovery:**
+  - Added `handleHostKeyChallenge` in `SftpProvider.jsx` and wired it into both `invokeSftp` and `AddSftpConnectionView` (`Test Connection`), allowing users to review and update changed SSH host keys (`HOST_KEY_MISMATCH`) via confirmation dialog.
+- **Search Fixes (Global Search & DualPane Folder Search):**
+  - Replaced the 24-hour `localStorage` auto-index skip in `MainLayout.jsx` with a per-session guard so fresh app launches populate the in-memory search index whenever `trie_size === 0`.
+  - Updated `GlobalSearch.jsx` to warn and start indexing when a search is attempted with an empty index (`trie_size === 0`).
+  - Wired `searchQuery` from `MainLayout.jsx` into `DualPane.jsx` so "Search in current folder" filters DualPane panels as well.
+
 ## [0.2.22] - 2026-12-11
 
 ### Fixed & Improved

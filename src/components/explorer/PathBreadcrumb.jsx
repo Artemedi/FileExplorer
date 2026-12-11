@@ -289,7 +289,7 @@ const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
         }
 
         // Simple local search filtering current directory contents
-        if (currentDirData && onSearch) {
+        if (onSearch) {
             onSearch(query);
         }
     };

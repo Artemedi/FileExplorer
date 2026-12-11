@@ -6,6 +6,51 @@ import { clientLogger } from '../utils/clientLogger';
 
 const SFTP_CONNECTIONS_STORAGE_KEY = 'fileExplorerSftpConnections';
 const HOST_KEY_UNTRUSTED_PREFIX = 'HOST_KEY_UNTRUSTED:';
+const HOST_KEY_MISMATCH_PREFIX = 'HOST_KEY_MISMATCH:';
+
+export async function handleHostKeyChallenge(error, host, portNum, isCurrent) {
+    const errMsg = getErrorMessage(error).trim();
+    const isUntrusted = errMsg.startsWith(HOST_KEY_UNTRUSTED_PREFIX);
+    const isMismatch = errMsg.startsWith(HOST_KEY_MISMATCH_PREFIX);
+    if (!isUntrusted && !isMismatch) {
+        return false;
+    }
+
+    let fingerprint = '';
+    let promptMessage = '';
+    let promptTitle = 'Untrusted SSH Host Key';
+
+    if (isUntrusted) {
+        fingerprint = errMsg.slice(HOST_KEY_UNTRUSTED_PREFIX.length).trim();
+        promptMessage = `The authenticity of host '${host}:${portNum}' can't be established.\nFingerprint: ${fingerprint}\n\nDo you want to trust this host key and continue?`;
+    } else {
+        const detail = errMsg.slice(HOST_KEY_MISMATCH_PREFIX.length).trim();
+        const gotMatch = detail.match(/got\s+([^\s)]+)/i);
+        fingerprint = gotMatch ? gotMatch[1].trim() : '';
+        if (!fingerprint) {
+            throw error;
+        }
+        promptTitle = 'Changed SSH Host Key';
+        promptMessage = `WARNING: The SSH host key for '${host}:${portNum}' has CHANGED!\n${detail}\n\nIf you rebuilt or reinstalled this server, you can update the trusted host key.\nDo you want to trust the new host key and continue?`;
+    }
+
+    const confirmed = await showConfirm(promptMessage, promptTitle);
+    if (isCurrent && !isCurrent()) {
+        const staleError = new Error('Stale SFTP request cancelled');
+        staleError.isStaleRequest = true;
+        throw staleError;
+    }
+    if (!confirmed) {
+        throw new Error('Host key verification cancelled by user');
+    }
+
+    await invoke('trust_sftp_host_key', {
+        host,
+        port: portNum,
+        expectedFingerprint: fingerprint
+    });
+    return true;
+}
 
 const SftpContext = createContext({
     sftpConnections: [],
@@ -234,28 +279,10 @@ export default function SftpProvider({ children }) {
             return await invoke(command, payload);
         } catch (error) {
             assertCurrent();
-            const errMsg = getErrorMessage(error).trim();
-            if (!errMsg.startsWith(HOST_KEY_UNTRUSTED_PREFIX)) {
+            const handled = await handleHostKeyChallenge(error, connection.host, portNum, isCurrent);
+            if (!handled) {
                 throw error;
             }
-
-            const fingerprint = errMsg.slice(HOST_KEY_UNTRUSTED_PREFIX.length).trim();
-            const confirmed = await showConfirm(
-                `The authenticity of host '${connection.host}:${portNum}' can't be established.\nFingerprint: ${fingerprint}\n\nDo you want to trust this host key and continue?`,
-                'Untrusted SSH Host Key'
-            );
-
-            assertCurrent();
-            if (!confirmed) {
-                throw new Error('Host key verification cancelled by user');
-            }
-
-            await invoke('trust_sftp_host_key', {
-                host: connection.host,
-                port: portNum,
-                expectedFingerprint: fingerprint
-            });
-
             assertCurrent();
             return await invoke(command, payload);
         }

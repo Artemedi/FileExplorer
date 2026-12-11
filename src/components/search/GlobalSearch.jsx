@@ -580,6 +580,15 @@ const GlobalSearch = ({ isOpen, onClose }) => {
         if (!searchEngineInfo.stats?.trie_size || searchEngineInfo.stats.trie_size === 0) {
             console.log('Search blocked - no files indexed yet');
             setResults([]);
+            const targetFolder = (currentDirectory && !currentDirectory.startsWith('sftp:') && !currentDirectory.startsWith('\\\\'))
+                ? currentDirectory
+                : systemInfo?.user_home_dir;
+            if (targetFolder && !isIndexing) {
+                showWarning('Search index is empty. Indexing files now — please retry in a moment.');
+                startAutoIndexing([{ mount_point: targetFolder }]);
+            } else {
+                showWarning('Search index is empty. Please index a folder or drive first.');
+            }
             return;
         }
 
