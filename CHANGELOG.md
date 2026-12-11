@@ -1,14 +1,29 @@
 # Changelog
 
-## [0.2.19] - Unreleased
+## [0.2.19] - 2026-12-11
 
-### Added
-- Independent SSH terminal sessions and detachable native windows that preserve the live shell.
+This release contains the complete R1–R4 terminal stabilization closeout, cross-platform CI hardening, native GUI acceptance, and the search correctness fix discovered during release verification.
 
-### Fixed
-- Preserve final terminal output on disconnect and wait for pending input before detach.
-- Detect stalled SSH transport and keep Explorer navigation tied to its owning terminal.
-- Restore the OpenSSL SSH backend on Windows and cancel pending Global Search blur updates when the view closes.
+### Terminal and SSH
+- Added independent SSH terminal sessions, duplicate SSH tabs, and detachable native terminal windows that preserve the same live shell and PTY.
+- Added PTY view ownership, epoch checks, stale-event rejection, bounded VT replay, output sequencing, DSR/DA/DECRQSS/OSC continuity, and safe attach/detach recovery.
+- Preserved final terminal output during disconnect and kept detach disabled until ordinary input acknowledgements complete.
+- Added PTY transport liveness detection, bounded writes, startup-output replay, overflow reporting, and explicit reconnect behavior.
+- Added explorer-to-terminal and terminal-to-explorer directory synchronization with shell integration across POSIX shells, `sudo`, `su`, and TUI applications.
+- Added detached-window ACLs and rejection of stale, foreign, or unauthorized PTY operations.
+
+### Explorer, Search, and Platform Support
+- Fixed compressed radix-tree completion at query boundaries so indexed paths remain exact for refined prefixes.
+- Restored the OpenSSL SSH backend on Windows.
+- Cancelled delayed Global Search blur updates when the view closes or regains focus.
+- Preserved existing SFTP, SMB/UNC, disk management, permissions, clipboard, preview, and search-engine capabilities from 0.2.17 and 0.2.18.
+
+### Verification and Release Engineering
+- Isolated Vitest files with forked workers and stabilized PTY lifecycle assertions around deterministic controller registration.
+- Passed 151 frontend tests, 11 audit tests, typecheck, build, Rust formatting, Clippy, standard Rust tests, all-feature compilation, and native custom-protocol builds on the verified tree.
+- Passed Linux Bazzite native smoke and extended handoff acceptance with 20 detach/attach cycles and 120/120 DSR responses.
+- Passed Windows Sandbox GUI/SFTP/SSH acceptance with ordered rendered output, native close, and clean process shutdown.
+- Published seven Linux, Windows, and macOS release artifacts from the accepted merge tree.
 
 ## [0.2.18] - 2026-11-24
 
