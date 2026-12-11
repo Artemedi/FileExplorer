@@ -17,6 +17,8 @@ const SftpContext = createContext({
     renameSftpItem: () => {},
     copySftpItem: () => {},
     moveSftpItem: () => {},
+    getSftpPermissions: async () => null,
+    setSftpPermissions: async () => false,
     openSftpFile: () => {},
     downloadAndOpenSftpFile: () => {},
     isSftpPath: () => false,
@@ -73,6 +75,7 @@ function isSftpNonFallbackError(error) {
         msg.includes('network') ||
         msg.includes('failed to connect') ||
         msg.includes('invalid sftp port') ||
+        msg.includes('cannot be identical') ||
         msg.includes('cancelled')
     );
 }
@@ -808,12 +811,85 @@ export default function SftpProvider({ children }) {
             showSuccess('Item copied successfully');
             return true;
         } catch (error) {
+            if (isPermissionDeniedError(error)) {
+                const sudoOp = isDirectory === true ? 'copy_dir' : 'copy_file';
+                let elevated = await runSshSudoOperation(
+                    sourceParsed.connection,
+                    sudoOp,
+                    sourceParsed.remotePath,
+                    targetParsed.remotePath
+                );
+                if (!elevated && isDirectory === undefined) {
+                    elevated = await runSshSudoOperation(
+                        sourceParsed.connection,
+                        'copy_dir',
+                        sourceParsed.remotePath,
+                        targetParsed.remotePath
+                    );
+                }
+                if (elevated) {
+                    showSuccess('Item copied with sudo');
+                    return true;
+                }
+            }
             const errMsg = getErrorMessage(error);
             console.error('Failed to copy SFTP item:', errMsg);
             showError(`Failed to copy item: ${errMsg}`);
             return false;
         }
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, runSshSudoOperation]);
+
+    const getSftpPermissions = useCallback(async (sftpPath) => {
+        const parsed = parseSftpPath(sftpPath);
+        if (!parsed || !parsed.connection) return null;
+
+        try {
+            return await invokeSftp('get_sftp_permissions', parsed.connection, {
+                path: parsed.remotePath
+            });
+        } catch (error) {
+            console.error('Failed to get SFTP permissions:', getErrorMessage(error));
+            return null;
+        }
     }, [parseSftpPath, invokeSftp]);
+
+    const setSftpPermissions = useCallback(async (sftpPath, modeOctal) => {
+        const parsed = parseSftpPath(sftpPath);
+        if (!parsed || !parsed.connection) return false;
+
+        const normalized = String(modeOctal || '').trim();
+        if (!/^[0-7]{3,4}$/.test(normalized)) {
+            showError(`Invalid permission mode: "${modeOctal}"`);
+            return false;
+        }
+
+        const modeInt = Number.parseInt(normalized, 8);
+        try {
+            await invokeSftp('set_sftp_permissions', parsed.connection, {
+                path: parsed.remotePath,
+                mode: modeInt
+            });
+            showSuccess(`Permissions updated to ${normalized.padStart(4, '0')}`);
+            return true;
+        } catch (error) {
+            if (isPermissionDeniedError(error)) {
+                const elevated = await runSshSudoOperation(
+                    parsed.connection,
+                    'chmod',
+                    parsed.remotePath,
+                    normalized.padStart(4, '0')
+                );
+                if (elevated) {
+                    showSuccess(`Permissions updated to ${normalized.padStart(4, '0')} with sudo`);
+                    return true;
+                }
+            }
+            const errMsg = getErrorMessage(error);
+            console.error('Failed to set SFTP permissions:', errMsg);
+            showError(`Failed to change permissions: ${errMsg}`);
+            return false;
+        }
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, runSshSudoOperation]);
 
     const moveSftpItem = useCallback(async (sftpPath, targetPath, isDirectory) => {
         const sourceParsed = parseSftpPath(sftpPath);
@@ -945,6 +1021,8 @@ export default function SftpProvider({ children }) {
         renameSftpItem,
         copySftpItem,
         moveSftpItem,
+        getSftpPermissions,
+        setSftpPermissions,
         openSftpFile,
         downloadAndOpenSftpFile,
         isSftpPath,

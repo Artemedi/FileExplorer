@@ -387,8 +387,10 @@ describe('w4-ui-shell: BUG-024, BUG-034, BUG-065, BUG-085', () => {
             destinationPath: 'C:\\TargetDir\\doc.txt',
         });
 
-        // NavigationButtons uses NotificationSystem instead of raw DOM toasts
+        // NavigationButtons uses NotificationSystem instead of raw DOM toasts and exposes an accessible Up button
         renderWithAppProviders(<NavigationButtons />);
+        const upBtn = screen.getByRole('button', { name: 'Up one level' });
+        expect(upBtn).toBeInTheDocument();
         fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
         await waitFor(() => expect(mockShowSuccess).toHaveBeenCalled());
 
@@ -426,5 +428,44 @@ describe('w4-ui-shell: BUG-024, BUG-034, BUG-065, BUG-085', () => {
         );
         const submenu = itemContainer.querySelector('.context-submenu');
         expect(parseInt(submenu.style.top, 10)).toBeGreaterThanOrEqual(8);
+    });
+
+    test('NavigationButtons Up button enables in nested directory and navigates to parent', async () => {
+        mockInvoke.mockImplementation(async (cmd, args) => {
+            if (cmd === 'get_volumes') return '[]';
+            if (cmd === 'open_directory') {
+                return JSON.stringify({ directories: [], files: [] });
+            }
+            if (cmd === 'load_settings') return null;
+            return null;
+        });
+
+        let fsApi;
+        function Probe() {
+            fsApi = useFileSystem();
+            return <NavigationButtons />;
+        }
+
+        renderWithAppProviders(<Probe />);
+
+        await waitFor(() => expect(fsApi).toBeDefined());
+        await waitFor(() => expect(fsApi.currentDirData).not.toBeNull());
+
+        await act(async () => {
+            await fsApi.loadDirectory('C:\\');
+        });
+        const upBtn = screen.getByRole('button', { name: 'Up one level' });
+        await waitFor(() => expect(upBtn).toBeDisabled());
+
+        await act(async () => {
+            await fsApi.loadDirectory('C:\\Users\\Alice');
+        });
+
+        expect(upBtn).not.toBeDisabled();
+
+        fireEvent.click(upBtn);
+        await waitFor(() => {
+            expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: 'C:\\Users' });
+        });
     });
 });

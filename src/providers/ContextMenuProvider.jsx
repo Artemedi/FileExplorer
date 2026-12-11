@@ -33,7 +33,7 @@ export default function ContextMenuProvider({ children }) {
 
     const { selectedItems, loadDirectory, clearSelection, moveToTrash, currentDirData } = useFileSystem();
     const { currentPath } = useHistory();
-    const { isSftpPath, parseSftpPath, copySftpItem, moveSftpItem, downloadAndOpenSftpFile } = useSftp();
+    const { isSftpPath, parseSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadAndOpenSftpFile } = useSftp();
     const { settings } = useSettings();
 
     // Check if item is in favorites
@@ -386,9 +386,14 @@ export default function ContextMenuProvider({ children }) {
                     }
                 } else {
                     // Copy operation - check if destination already exists and ask how to resolve
+                    const itemIsDir = typeof item.isDirectory === 'boolean'
+                        ? item.isDirectory
+                        : ('sub_file_count' in item ? true : undefined);
                     let destPath = joinPath(destRoot, fileName);
-                    const isSameLoc = !sourceIsSftp && !destIsSftp
-                        && normalizePath(sourcePath).toLowerCase() === normalizePath(destPath).toLowerCase();
+                    const isSameLoc = sourceIsSftp && destIsSftp
+                        ? normalizePath(sourcePath) === normalizePath(destPath)
+                        : (!sourceIsSftp && !destIsSftp
+                            && normalizePath(sourcePath).toLowerCase() === normalizePath(destPath).toLowerCase());
                     let targetExists = isSameLoc;
                     if (!targetExists && !destIsSftp) {
                         try {
@@ -401,6 +406,9 @@ export default function ContextMenuProvider({ children }) {
                         } catch {
                             targetExists = false;
                         }
+                    } else if (!targetExists && destIsSftp && destRoot === currentPath && currentDirData) {
+                        const allEntries = [...(currentDirData.directories || []), ...(currentDirData.files || [])];
+                        targetExists = allEntries.some((entry) => entry.name === fileName);
                     }
 
                     if (targetExists) {
@@ -414,23 +422,31 @@ export default function ContextMenuProvider({ children }) {
                             continue;
                         }
                         if (resolution.action === 'replace') {
-                            await invoke('move_to_trash', { path: destPath }).catch(() => {});
+                            if (destIsSftp) {
+                                await deleteSftpItem(destPath, itemIsDir);
+                            } else {
+                                await invoke('move_to_trash', { path: destPath }).catch(() => {});
+                            }
                         } else if (resolution.action === 'rename_new') {
                             const chosen = (resolution.customName || '').trim();
                             destPath = chosen ? joinPath(destRoot, chosen) : await generateUniqueDestPath(destRoot, fileName);
                         } else if (resolution.action === 'rename_original') {
                             const origNewName = (resolution.customName || '').trim();
                             if (!origNewName) continue;
-                            await invoke('rename', {
-                                oldPath: destPath,
-                                newPath: joinPath(destRoot, origNewName),
-                            });
+                            if (destIsSftp) {
+                                await renameSftpItem(destPath, origNewName, itemIsDir);
+                            } else {
+                                await invoke('rename', {
+                                    oldPath: destPath,
+                                    newPath: joinPath(destRoot, origNewName),
+                                });
+                            }
                         }
                     }
 
                     if (sourceIsSftp || destIsSftp) {
                         if (sourceIsSftp && destIsSftp) {
-                            const copied = await copySftpItem(sourcePath, destPath);
+                            const copied = await copySftpItem(sourcePath, destPath, itemIsDir);
                             if (copied) anySucceeded = true;
                         } else {
                             showError('Copying between SFTP and local file systems is not yet supported');
@@ -464,7 +480,7 @@ export default function ContextMenuProvider({ children }) {
         } finally {
             setIsProcessing(false);
         }
-    }, [clipboard, currentPath, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, generateUniqueDestPath]);
+    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, generateUniqueDestPath]);
 
     const isDeletingRef = useRef(false);
 
@@ -1157,6 +1173,23 @@ export default function ContextMenuProvider({ children }) {
                 }
             }
         );
+
+        if (isSftpPath(contextTarget.path) && selectionCount === 1) {
+            menuItems.push(
+                { type: 'separator' },
+                {
+                    id: 'change-permissions',
+                    label: 'Change Permissions...',
+                    icon: 'settings',
+                    disabled: isProcessing,
+                    action: () => {
+                        document.dispatchEvent(new CustomEvent('open-permissions-modal', {
+                            detail: { item: contextTarget }
+                        }));
+                    }
+                }
+            );
+        }
 
         // Add properties at the end
         menuItems.push(

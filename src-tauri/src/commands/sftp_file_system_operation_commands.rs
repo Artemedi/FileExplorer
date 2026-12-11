@@ -1147,10 +1147,18 @@ fn copy_file_sftp_impl(
     source_path: String,
     destination_path: String,
 ) -> Result<String, String> {
-    if source_path.trim() == destination_path.trim() {
+    let src_norm = source_path.trim().trim_end_matches(['/', '\\']);
+    let dst_norm = destination_path.trim().trim_end_matches(['/', '\\']);
+    if !src_norm.is_empty() && src_norm == dst_norm {
         return Err("Source and destination paths cannot be identical".to_string());
     }
     let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+
+    if let Ok(stat) = sftp.stat(Path::new(&source_path)) {
+        if stat.is_dir() {
+            return Err("Source path is a directory, not a file".to_string());
+        }
+    }
 
     let mut source_file = sftp
         .open(Path::new(&source_path))
@@ -1460,6 +1468,56 @@ fn move_directory_sftp_impl(
     Ok(format!(
         "Directory moved from {source_path} to {destination_path}"
     ))
+}
+
+#[tauri::command]
+pub async fn get_sftp_permissions(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    path: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+        let stat = sftp.stat(Path::new(&path)).map_err(|e| e.to_string())?;
+        let perm = stat
+            .perm
+            .ok_or_else(|| "SFTP server did not return file permissions".to_string())?;
+        Ok(format!("{:04o}", perm & 0o7777))
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
+}
+
+#[tauri::command]
+pub async fn set_sftp_permissions(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    path: String,
+    mode: u32,
+) -> Result<String, String> {
+    if mode > 0o7777 {
+        return Err(format!("Invalid permission mode: {mode:o}"));
+    }
+    tokio::task::spawn_blocking(move || {
+        let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+        let stat = FileStat {
+            size: None,
+            uid: None,
+            gid: None,
+            perm: Some(mode),
+            atime: None,
+            mtime: None,
+        };
+        sftp.setstat(Path::new(&path), stat)
+            .map_err(|e| e.to_string())?;
+        Ok(format!("Permissions updated to {:04o}", mode))
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
 }
 
 #[tauri::command]
