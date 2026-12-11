@@ -856,6 +856,7 @@ describe('TERM-R1 PTY lifecycle', () => {
         });
         render(<Terminal isOpen={true} onToggle={vi.fn()} />);
         const view = await screen.findByTestId('pty-1');
+        await waitFor(() => expect(mockRegister).toHaveBeenCalledWith('pty-1', expect.any(Function)));
         fireEvent.click(screen.getByRole('button', { name: 'Detach to Window' }));
         await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('ssh_detach_pty', { sessionId: 'pty-1' }));
         emit('ssh-pty-window', { session_id: 'pty-1', epoch: 2, phase: 'detached', label: 'terminal-pty-1-1' });

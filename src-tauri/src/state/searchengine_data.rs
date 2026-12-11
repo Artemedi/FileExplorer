@@ -2494,75 +2494,34 @@ mod tests_searchengine_state {
 
     #[test]
     fn test_interactive_search_scenarios() {
-        // This test simulates a user interacting with the search engine
         let (settings_state, _settings_dir) = create_isolated_test_settings();
         let state = SearchEngineState::new(settings_state);
-        let (_test_dir, mut paths) = collect_test_paths(Some(100));
 
-        // Ensure we have distinct paths with predictable content
-        paths.push("/test/document1.txt".to_string());
-        paths.push("/test/document2.txt".to_string());
-        paths.push("/test/documents/file.txt".to_string());
-        paths.push("/test/docs/readme.md".to_string());
-
-        // Add "folder" entries that would only match "do" but not "doc"
-        paths.push("/test/downloads/file1.txt".to_string());
-        paths.push("/test/downloads/file2.txt".to_string());
-
-        // Add paths to the engine
-        for path in &paths {
+        // Both queries have enough prefix results to avoid fuzzy fallback.
+        let broad_only: Vec<_> = (0..12).map(|i| format!("/test/doc-{i:02}.txt")).collect();
+        let refined: Vec<_> = (0..10)
+            .map(|i| format!("/test/document-{i:02}.txt"))
+            .collect();
+        let expected_initial: Vec<_> = broad_only.iter().chain(&refined).cloned().collect();
+        for path in &expected_initial {
             state.add_path(path).expect("Failed to add path");
         }
+        state
+            .add_path("/test/summary.txt")
+            .expect("Failed to add unrelated path");
 
-        // Scenario 1: User performs a search, then refines it with more specific terms
-        let initial_search_term = "doc";
-        let refined_search_term = "docu";
-
-        let initial_search = state
-            .search(initial_search_term)
-            .expect("Initial search failed");
-        log_info!(
-            "Initial search for '{}' found {} results",
-            initial_search_term,
-            initial_search.len()
-        );
-
-        for (i, (path, score)) in initial_search.iter().take(5).enumerate() {
-            log_info!("  Initial result #{}: {} (score: {})", i + 1, path, score);
-        }
-
-        let refined_search = state
-            .search(refined_search_term)
-            .expect("Refined search failed");
-        log_info!(
-            "Refined search for '{}' found {} results",
-            refined_search_term,
-            refined_search.len()
-        );
-
-        for (i, (path, score)) in refined_search.iter().take(5).enumerate() {
-            log_info!("  Refined result #{}: {} (score: {})", i + 1, path, score);
-        }
-
-        // Count paths that match each search term
-        let do_matches = paths.iter().filter(|p| p.contains("do")).count();
-        let doc_matches = paths.iter().filter(|p| p.contains("doc")).count();
-
-        log_info!(
-            "Paths containing 'do': {}, paths containing 'doc': {}",
-            do_matches,
-            doc_matches
-        );
-
-        // Only assert if the dataset should logically support our assumption
-        if doc_matches <= do_matches {
-            assert!(
-                refined_search.len() <= initial_search.len(),
-                "Refined search should return fewer or equal results"
-            );
-        } else {
-            log_info!("Skipping assertion - test data has more 'doc' matches than 'do' matches");
-        }
+        let paths_for = |query| {
+            let mut paths: Vec<_> = state
+                .search(query)
+                .expect("Search failed")
+                .into_iter()
+                .map(|(path, _score)| path)
+                .collect();
+            paths.sort_unstable();
+            paths
+        };
+        assert_eq!(paths_for("/test/doc"), expected_initial);
+        assert_eq!(paths_for("/test/docu"), refined);
     }
 
     #[test]
