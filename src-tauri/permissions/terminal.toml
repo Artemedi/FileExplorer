@@ -82,6 +82,8 @@ commands.allow = [
   "store_ssh_profile",
   "get_sftp_permissions",
   "set_sftp_permissions",
+  "download_sftp_item",
+  "upload_sftp_item",
   "ssh_execute_command",
   "ssh_sudo_exec",
   "ssh_probe_zstd",

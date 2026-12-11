@@ -1,5 +1,6 @@
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTheme } from '../providers/ThemeProvider';
+import { getSftpParentRemotePath } from '../utils/pathUtils';
 import { useFileSystem } from '../providers/FileSystemProvider';
 import { useContextMenu } from '../providers/ContextMenuProvider';
 import { useHistory } from '../providers/HistoryProvider';
@@ -116,6 +117,9 @@ const MainLayout = () => {
 
     const currentPathRef = useRef(currentPath);
     currentPathRef.current = currentPath;
+
+    const currentDirDataRef = useRef(currentDirData);
+    currentDirDataRef.current = currentDirData;
 
     const canGoBackRef = useRef(canGoBack);
     canGoBackRef.current = canGoBack;
@@ -677,14 +681,13 @@ const MainLayout = () => {
 
         if (isSftpPath(path)) {
             const parsed = parseSftpPath(path);
-            if (parsed && parsed.connection && parsed.remotePath && parsed.remotePath !== '.' && parsed.remotePath !== '/') {
-                const parts = parsed.remotePath.replace(/\/+$/, '').split('/').filter(Boolean);
-                if (parts.length > 1) {
-                    parts.pop();
-                    const parentRemote = parts.join('/');
+            if (parsed && parsed.connection) {
+                const parentRemote = getSftpParentRemotePath(
+                    parsed.remotePath,
+                    currentDirDataRef.current?.resolved_path
+                );
+                if (parentRemote) {
                     loadDirectory(`sftp:${parsed.connectionName}:${parentRemote}`);
-                } else {
-                    loadDirectory(`sftp:${parsed.connectionName}:.`);
                 }
             }
             return;

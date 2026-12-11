@@ -58,6 +58,7 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
         }
     });
     const [isAddSftpModalOpen, setIsAddSftpModalOpen] = useState(false);
+    const [editingSftpConnection, setEditingSftpConnection] = useState(null);
     const { statusesById: networkHealthById } = useNetworkHealth([
         ...networkShares.map((share) => ({
             id: `smb:${share.path}`,
@@ -120,8 +121,8 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
         };
     }, [loadSftpConnections]);
 
-    // Add SFTP connection (never store plaintext password in localStorage)
-    const addSftpConnection = (conn) => {
+    // Add or update SFTP connection (never store plaintext password in localStorage)
+    const addSftpConnection = (conn, previousName = null) => {
         try {
             const { password: _omitted, ...safeConn } = conn || {};
             let existing = [];
@@ -131,13 +132,16 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
             } catch {
                 existing = [];
             }
-            const newConnections = [...existing, safeConn];
+            const newConnections = previousName
+                ? existing.map((item) => (item?.name === previousName ? safeConn : item))
+                : [...existing, safeConn];
             localStorage.setItem('fileExplorerSftpConnections', JSON.stringify(newConnections));
             window.dispatchEvent(new CustomEvent('sftp-connections-updated'));
             window.dispatchEvent(new StorageEvent('storage', {
                 key: 'fileExplorerSftpConnections',
                 newValue: JSON.stringify(newConnections)
             }));
+            setEditingSftpConnection(null);
             setIsAddSftpModalOpen(false);
         } catch (err) {
             // ignore
@@ -771,11 +775,21 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
                                                         console.error('Failed to connect to SFTP:', error);
                                                     }
                                                 }}
-                                                actions={[{
-                                                    icon: 'x',
-                                                    tooltip: 'Remove SFTP Connection',
-                                                    onClick: () => removeSftpConnection(conn)
-                                                }]}
+                                                actions={[
+                                                    {
+                                                        icon: 'edit',
+                                                        tooltip: 'Edit SFTP Connection',
+                                                        onClick: () => {
+                                                            setEditingSftpConnection(conn);
+                                                            setIsAddSftpModalOpen(true);
+                                                        }
+                                                    },
+                                                    {
+                                                        icon: 'x',
+                                                        tooltip: 'Remove SFTP Connection',
+                                                        onClick: () => removeSftpConnection(conn)
+                                                    }
+                                                ]}
                                             />
                                         ))}
                                     </>
@@ -783,12 +797,16 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
                             </ul>
                         )}
                     </section>
-            {/* Modal for adding SFTP connection */}
+            {/* Modal for adding/editing SFTP connection */}
             <AddSftpConnectionView
                 isOpen={isAddSftpModalOpen}
-                onClose={() => setIsAddSftpModalOpen(false)}
+                onClose={() => {
+                    setIsAddSftpModalOpen(false);
+                    setEditingSftpConnection(null);
+                }}
                 onAdd={addSftpConnection}
                 existingConnections={sftpConnections}
+                initialConnection={editingSftpConnection}
             />
 
             {/* Permission Helper Modal */}

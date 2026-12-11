@@ -33,7 +33,7 @@ export default function ContextMenuProvider({ children }) {
 
     const { selectedItems, loadDirectory, clearSelection, moveToTrash, currentDirData } = useFileSystem();
     const { currentPath } = useHistory();
-    const { isSftpPath, parseSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadAndOpenSftpFile } = useSftp();
+    const { isSftpPath, parseSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, downloadAndOpenSftpFile } = useSftp();
     const { settings } = useSettings();
 
     // Check if item is in favorites
@@ -448,8 +448,12 @@ export default function ContextMenuProvider({ children }) {
                         if (sourceIsSftp && destIsSftp) {
                             const copied = await copySftpItem(sourcePath, destPath, itemIsDir);
                             if (copied) anySucceeded = true;
+                        } else if (sourceIsSftp && !destIsSftp) {
+                            const downloaded = await downloadSftpItem(sourcePath, destPath, itemIsDir);
+                            if (downloaded) anySucceeded = true;
                         } else {
-                            showError('Copying between SFTP and local file systems is not yet supported');
+                            const uploaded = await uploadSftpItem(sourcePath, destPath, itemIsDir);
+                            if (uploaded) anySucceeded = true;
                         }
                     } else {
                         await invoke('copy_file_or_dir', {
@@ -480,7 +484,7 @@ export default function ContextMenuProvider({ children }) {
         } finally {
             setIsProcessing(false);
         }
-    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, generateUniqueDestPath]);
+    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, generateUniqueDestPath]);
 
     const isDeletingRef = useRef(false);
 

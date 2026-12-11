@@ -1,5 +1,5 @@
 
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import Modal from '../common/Modal';
@@ -25,7 +25,7 @@ function parseValidPort(port) {
  * @param {Function} props.onAdd - Function to add the SFTP connection
  * @param {Array} [props.existingConnections] - Optional list of existing connections for uniqueness check
  */
-const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) => {
+const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections, initialConnection = null }) => {
 	const [name, setName] = useState('');
 	const [host, setHost] = useState('localhost');
 	const [port, setPort] = useState('22');
@@ -64,6 +64,25 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) 
 		setTestResult(null);
 		setError(null);
 	};
+
+	useEffect(() => {
+		if (!isOpen) return;
+		if (initialConnection && typeof initialConnection === 'object') {
+			setName(initialConnection.name || '');
+			setHost(initialConnection.host || 'localhost');
+			setPort(String(initialConnection.port ?? 22));
+			setAuthType(initialConnection.authType || 'password');
+			setUsername(initialConnection.username || '');
+			setPassword('');
+			setPrivateKeyPath(initialConnection.privateKeyPath || '');
+			setCertificatePath(initialConnection.certificatePath || '');
+			setCompressionMode(initialConnection.compressionMode || 'auto');
+			setTestResult(null);
+			setError(null);
+		} else {
+			resetForm();
+		}
+	}, [isOpen, initialConnection]);
 
 	const handleTestConnection = async () => {
 		const trimmedHost = host.trim();
@@ -137,7 +156,7 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) 
 				connectionsList = [];
 			}
 		}
-		if (connectionsList.some(c => c?.name === trimmedName)) {
+		if (connectionsList.some(c => c?.name === trimmedName && (!initialConnection || c?.name !== initialConnection.name))) {
 			setError(`A connection named "${trimmedName}" already exists`);
 			return;
 		}
@@ -163,7 +182,7 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) 
 				await invoke('store_sftp_credentials', { connectionKey, password });
 			}
 
-			onAdd({
+			const connPayload = {
 				name: trimmedName,
 				host: trimmedHost,
 				port: portNum,
@@ -172,7 +191,12 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) 
 				...(privateKeyPath.trim() ? { privateKeyPath: privateKeyPath.trim() } : {}),
 				...(certificatePath.trim() ? { certificatePath: certificatePath.trim() } : {}),
 				compressionMode
-			});
+			};
+			if (initialConnection?.name) {
+				onAdd(connPayload, initialConnection.name);
+			} else {
+				onAdd(connPayload);
+			}
 			resetForm();
 		} catch (e) {
 			setError(e?.toString() || 'Failed to store SFTP credentials');
@@ -190,7 +214,7 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) 
 		<Modal
 			isOpen={isOpen}
 			onClose={handleClose}
-			title="Add SFTP Connection"
+			title={initialConnection ? 'Edit SFTP Connection' : 'Add SFTP Connection'}
 			size="sm"
 			footer={
 				<>
@@ -207,7 +231,7 @@ const AddSftpConnectionView = ({ isOpen, onClose, onAdd, existingConnections }) 
 						onClick={handleAdd}
 						disabled={saving || !name.trim() || !host.trim() || !String(port).trim()}
 					>
-						{saving ? 'Adding...' : 'Add'}
+						{initialConnection ? (saving ? 'Saving...' : 'Save') : (saving ? 'Adding...' : 'Add')}
 					</Button>
 				</>
 			}

@@ -28,6 +28,7 @@ import {
     normalizePath,
     replaceFileName,
     isRootPath,
+    getSftpParentRemotePath,
 } from '../src/utils/pathUtils.ts';
 
 const defaultSettingsValue = {
@@ -423,6 +424,14 @@ describe('TP-FE-STATE-10: pathUtils UNC, SFTP, lowercase drive, and relative pat
         expect(isRootPath('c:\\')).toBe(true);
         expect(isRootPath('sftp://host/')).toBe(true);
         expect(isRootPath('sftp:conn:.')).toBe(true);
+
+        expect(getSftpParentRemotePath('/srv/pg_data/log')).toBe('/srv/pg_data');
+        expect(getSftpParentRemotePath('/srv')).toBe('/');
+        expect(getSftpParentRemotePath('/')).toBeNull();
+        expect(getSftpParentRemotePath('.', '/home/vitakor')).toBe('/home');
+        expect(getSftpParentRemotePath('.', null)).toBe('/');
+        expect(getSftpParentRemotePath('sub/dir')).toBe('sub');
+        expect(getSftpParentRemotePath('sub')).toBe('.');
     });
 });
 

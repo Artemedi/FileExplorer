@@ -101,7 +101,7 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
     const committedPaneRef = useRef('left');
     const paneHasDataRef = useRef({ left: false, right: false });
     const { settings } = useSettings();
-    const { isSftpPath, loadSftpDirectory, copySftpItem } = useSftp();
+    const { isSftpPath, loadSftpDirectory, copySftpItem, downloadSftpItem, uploadSftpItem } = useSftp();
     const { t } = useTranslation();
 
     const [activePane, setActivePane] = useState('left');
@@ -459,8 +459,12 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, onColumnsChange, o
                     if (sourceIsSftp && destIsSftp) {
                         const ok = await copySftpItem(item.path, dest, Boolean(item.isDirectory));
                         if (ok) copied++;
+                    } else if (sourceIsSftp && !destIsSftp) {
+                        const ok = await downloadSftpItem(item.path, dest, Boolean(item.isDirectory));
+                        if (ok) copied++;
                     } else {
-                        showError('Copying between SFTP and local file systems is not yet supported');
+                        const ok = await uploadSftpItem(item.path, dest, Boolean(item.isDirectory));
+                        if (ok) copied++;
                     }
                 } else {
                     await invoke('copy_file_or_dir', {

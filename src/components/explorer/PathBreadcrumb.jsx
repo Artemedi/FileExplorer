@@ -53,23 +53,24 @@ const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
                     ? `${parsed.connection.username}@`
                     : '';
                 // Add connection as root segment
+                const isAbsRemote = Boolean(parsed.remotePath && parsed.remotePath.startsWith('/'));
                 segments.push({
                     name: `${userPrefix}${parsed.connection.host}`,
-                    path: `sftp:${parsed.connectionName}:.`,
+                    path: `sftp:${parsed.connectionName}:${isAbsRemote ? '/' : '.'}`,
                     displayPath: `sftp://${userPrefix}${parsed.connection.host}/`,
                 });
 
                 // Parse the remote path and add segments
-                if (parsed.remotePath && parsed.remotePath !== '.') {
+                if (parsed.remotePath && parsed.remotePath !== '.' && parsed.remotePath !== '/') {
                     const pathParts = parsed.remotePath.split('/').filter(part => part && part !== '.');
                     let buildPath = '';
                     
                     for (let i = 0; i < pathParts.length; i++) {
-                        buildPath += (buildPath ? '/' : '') + pathParts[i];
+                        buildPath += (isAbsRemote || buildPath ? '/' : '') + pathParts[i];
                         segments.push({
                             name: pathParts[i],
                             path: `sftp:${parsed.connectionName}:${buildPath}`,
-                            displayPath: `sftp://${userPrefix}${parsed.connection.host}/${buildPath}`,
+                            displayPath: `sftp://${userPrefix}${parsed.connection.host}/${buildPath.replace(/^\/+/, '')}`,
                         });
                     }
                 }

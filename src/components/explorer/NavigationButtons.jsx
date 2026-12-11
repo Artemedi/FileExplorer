@@ -3,7 +3,7 @@ import { useHistory } from '../../providers/HistoryProvider';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useSftp } from '../../providers/SftpProvider';
 import { useTranslation } from '../../i18n';
-import { getDirectoryPath, isRootPath } from '../../utils/pathUtils';
+import { getDirectoryPath, isRootPath, getSftpParentRemotePath } from '../../utils/pathUtils';
 import { showSuccess, showError } from '../../utils/NotificationSystem';
 import './navigationButtons.css';
 
@@ -13,7 +13,7 @@ import './navigationButtons.css';
  */
 const NavigationButtons = () => {
     const { canGoBack, canGoForward, goBack, goForward, currentPath } = useHistory();
-    const { loadDirectory, loadVolumes } = useFileSystem();
+    const { loadDirectory, loadVolumes, currentDirData } = useFileSystem();
     const { isSftpPath, parseSftpPath } = useSftp();
     const { t } = useTranslation();
 
@@ -22,13 +22,14 @@ const NavigationButtons = () => {
 
         if (isSftpPath(currentPath)) {
             const parsed = parseSftpPath(currentPath);
-            if (parsed && parsed.connection && parsed.remotePath && parsed.remotePath !== '.' && parsed.remotePath !== '/') {
-                const parts = parsed.remotePath.replace(/\/+$/, '').split('/').filter(Boolean);
-                if (parts.length > 1) {
-                    parts.pop();
-                    return `sftp:${parsed.connectionName}:${parts.join('/')}`;
+            if (parsed && parsed.connection) {
+                const parentRemote = getSftpParentRemotePath(
+                    parsed.remotePath,
+                    currentDirData?.resolved_path
+                );
+                if (parentRemote) {
+                    return `sftp:${parsed.connectionName}:${parentRemote}`;
                 }
-                return `sftp:${parsed.connectionName}:.`;
             }
             return null;
         }
@@ -36,7 +37,7 @@ const NavigationButtons = () => {
         if (isRootPath(currentPath)) return null;
         const parent = getDirectoryPath(currentPath);
         return parent && parent !== currentPath ? parent : null;
-    }, [currentPath, isSftpPath, parseSftpPath]);
+    }, [currentPath, currentDirData?.resolved_path, isSftpPath, parseSftpPath]);
 
     const canGoUp = Boolean(parentPath);
     const upLabel = t('dualPane.up', 'Up one level');

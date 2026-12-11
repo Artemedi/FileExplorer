@@ -325,3 +325,38 @@ export const isPathOrDescendant = (
         normCandidate.startsWith(`${normTarget}\\`)
     );
 };
+
+/**
+ * Computes the parent remote POSIX path for an SFTP location.
+ * Preserves leading `/` for absolute paths and resolves `.` (home) via `resolvedPath` or `/`.
+ */
+export const getSftpParentRemotePath = (
+    remotePath?: string | null,
+    resolvedPath?: string | null
+): string | null => {
+    const raw = (remotePath || '').trim();
+    if (raw === '/') return null;
+
+    if (!raw || raw === '.' || raw === '~') {
+        const resolved = (resolvedPath || '').trim();
+        if (resolved.startsWith('/')) {
+            if (resolved === '/') return null;
+            const parts = resolved.replace(/\/+$/, '').split('/').filter(Boolean);
+            if (parts.length > 1) {
+                parts.pop();
+                return `/${parts.join('/')}`;
+            }
+            return '/';
+        }
+        return '/';
+    }
+
+    const isAbs = raw.startsWith('/');
+    const parts = raw.replace(/\/+$/, '').split('/').filter(Boolean);
+    if (parts.length === 0) return null;
+    parts.pop();
+    if (isAbs) {
+        return parts.length > 0 ? `/${parts.join('/')}` : '/';
+    }
+    return parts.length > 0 ? parts.join('/') : '.';
+};

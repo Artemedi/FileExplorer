@@ -19,6 +19,8 @@ const SftpContext = createContext({
     moveSftpItem: () => {},
     getSftpPermissions: async () => null,
     setSftpPermissions: async () => false,
+    downloadSftpItem: async () => false,
+    uploadSftpItem: async () => false,
     openSftpFile: () => {},
     downloadAndOpenSftpFile: () => {},
     isSftpPath: () => false,
@@ -509,6 +511,9 @@ export default function SftpProvider({ children }) {
 
             const transformedData = {
                 directory: createSftpUrl(connection, remotePath),
+                resolved_path: (typeof dirData.sftp_directory === 'string' && dirData.sftp_directory.startsWith('/'))
+                    ? dirData.sftp_directory
+                    : undefined,
                 directories: mapEntries(dirData.directories, true),
                 files: mapEntries(dirData.files, false)
             };
@@ -891,6 +896,50 @@ export default function SftpProvider({ children }) {
         }
     }, [parseSftpPath, invokeSftp, isPermissionDeniedError, runSshSudoOperation]);
 
+    const downloadSftpItem = useCallback(async (sftpPath, localPath, isDirectory) => {
+        const sourceParsed = parseSftpPath(sftpPath);
+        if (!sourceParsed || !sourceParsed.connection || !localPath) {
+            return false;
+        }
+        try {
+            const payload = {
+                remotePath: sourceParsed.remotePath,
+                localPath,
+                ...(typeof isDirectory === 'boolean' ? { isDirectory } : {})
+            };
+            await invokeSftp('download_sftp_item', sourceParsed.connection, payload);
+            showSuccess('Item copied from SFTP successfully');
+            return true;
+        } catch (error) {
+            const errMsg = getErrorMessage(error);
+            console.error('Failed to download SFTP item:', errMsg);
+            showError(`Failed to copy item from SFTP: ${errMsg}`);
+            return false;
+        }
+    }, [parseSftpPath, invokeSftp]);
+
+    const uploadSftpItem = useCallback(async (localPath, sftpPath, isDirectory) => {
+        const targetParsed = parseSftpPath(sftpPath);
+        if (!targetParsed || !targetParsed.connection || !localPath) {
+            return false;
+        }
+        try {
+            const payload = {
+                localPath,
+                remotePath: targetParsed.remotePath,
+                ...(typeof isDirectory === 'boolean' ? { isDirectory } : {})
+            };
+            await invokeSftp('upload_sftp_item', targetParsed.connection, payload);
+            showSuccess('Item uploaded to SFTP successfully');
+            return true;
+        } catch (error) {
+            const errMsg = getErrorMessage(error);
+            console.error('Failed to upload item to SFTP:', errMsg);
+            showError(`Failed to copy item to SFTP: ${errMsg}`);
+            return false;
+        }
+    }, [parseSftpPath, invokeSftp]);
+
     const moveSftpItem = useCallback(async (sftpPath, targetPath, isDirectory) => {
         const sourceParsed = parseSftpPath(sftpPath);
         const targetParsed = parseSftpPath(targetPath);
@@ -1023,6 +1072,8 @@ export default function SftpProvider({ children }) {
         moveSftpItem,
         getSftpPermissions,
         setSftpPermissions,
+        downloadSftpItem,
+        uploadSftpItem,
         openSftpFile,
         downloadAndOpenSftpFile,
         isSftpPath,

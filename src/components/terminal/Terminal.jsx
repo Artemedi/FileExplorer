@@ -230,7 +230,7 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
     const directoryRequestIdRef = useRef(getDirectoryRequestId);
     directoryRequestIdRef.current = getDirectoryRequestId;
     const lastExplorerRevisionRef = useRef(null);
-    const { settings } = useSettings();
+    const { settings, updateSetting } = useSettings();
     const { isSftpPath, parseSftpPath, createSftpUrl, executeSshCommand, startSshPty } = useSftp();
     const parsedSftp = isSftpPath(currentPath) ? parseSftpPath(currentPath) : null;
     const currentPathRef = useRef(currentPath);
@@ -491,6 +491,9 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
             if (live?.sshFollowsExplorer) {
                 lastFailedSyncDirRef.current.delete(tab.id);
                 forceSyncNextOscRef.current.add(tab.id);
+                if (settings?.terminal_sync_explorer_to_terminal !== true && typeof updateSetting === 'function') {
+                    updateSetting('terminal_sync_explorer_to_terminal', true);
+                }
             }
             if (!await injectShellIntegration(sid)) forceSyncNextOscRef.current.delete(tab.id);
         } finally {
@@ -1000,21 +1003,28 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
             if (
                 settings?.terminal_sync_explorer_to_terminal === true &&
                 sid && ptyOwnersRef.current.get(sid) === existingTab.id &&
-                rawTarget && rawTarget !== '.' &&
+                rawTarget &&
                 shellHookSeenRef.current.get(sid) === true &&
                 shellIdleRef.current.get(sid) === true &&
                 !explorerCdRef.current.has(sid) &&
                 !manualHookRequestsRef.current.has(sid) && canInjectShellInput(sid)
             ) {
-                const normalizedTarget = normalizeRemotePosixPath(rawTarget);
+                const resolvedHome = rawTarget === '.'
+                    ? (sshHomeDirRef.current.get(existingTab.id) || null)
+                    : null;
+                const normalizedTarget = rawTarget === '.'
+                    ? (resolvedHome ? normalizeRemotePosixPath(resolvedHome) : '~')
+                    : normalizeRemotePosixPath(rawTarget);
                 const currentPtyDir = existingTab.sshWorkingDir && existingTab.sshWorkingDir !== '.'
                     ? normalizeRemotePosixPath(existingTab.sshWorkingDir)
                     : null;
-                if (normalizedTarget !== currentPtyDir) {
+                if (normalizedTarget === '~' ? currentPtyDir !== null : normalizedTarget !== currentPtyDir) {
                     const pending = { target: normalizedTarget };
                     explorerCdRef.current.set(sid, pending);
                     shellIdleRef.current.set(sid, false);
-                    const cmd = ' cd -- ' + escapePosixSingleQuote(normalizedTarget) + '\n';
+                    const cmd = normalizedTarget === '~'
+                        ? ' cd\n'
+                        : ' cd -- ' + escapePosixSingleQuote(normalizedTarget) + '\n';
                     writePty(sid, cmd).then((accepted) => {
                         if (!accepted && explorerCdRef.current.get(sid) === pending) {
                             explorerCdRef.current.delete(sid);

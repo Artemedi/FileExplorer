@@ -1,5 +1,19 @@
 # Changelog
 
+## [0.2.21] - 2026-12-11
+
+### Fixed & Improved
+- **SFTP ↔ Local Copy/Paste (`download_sftp_item` / `upload_sftp_item`):**
+  - Implemented file and recursive directory transfer between SFTP and local file systems in both `ContextMenuProvider` (Copy/Paste) and `DualPane` (F5 / Copy to Opposite Pane), replacing the `"Copying between SFTP and local file systems is not yet supported"` error.
+- **SFTP Up Navigation & Breadcrumbs:**
+  - Preserved leading `/` on absolute SFTP paths in `NavigationButtons`, `MainLayout.handleGoUp`, and `PathBreadcrumb` (fixing `Failed to load "srv/pg_data": [SFTP(2)] no such file`).
+  - Resolved SFTP home (`.`) via `sftp.realpath` in `load_dir_impl` so the Up button works from the initial SFTP home directory (navigating to parent or `/`).
+- **SFTP Connection Editing:**
+  - Added editing for existing SFTP connections (`Edit SFTP Connection` action in `Sidebar` + edit mode in `AddSftpConnectionView`) without losing stored credentials.
+- **Two-Way Explorer ↔ SSH Terminal Sync:**
+  - Clicking `Sync` on an attached SSH terminal tab now automatically enables `terminal_sync_explorer_to_terminal` so Explorer navigation also `cd`s the linked SSH shell.
+  - Added Explorer → Terminal `cd` support when navigating back to SFTP home (`.`).
+
 ## [0.2.20] - 2026-12-11
 
 ### Fixed & Improved

@@ -196,4 +196,51 @@ describe('Terminal explorer-to-terminal cd synchronization', () => {
 
         expect(mockInvoke).not.toHaveBeenCalledWith('ssh_write_pty', expect.anything());
     });
+
+    test('navigating Explorer to SFTP home (.) syncs terminal back to home', async () => {
+        const { rerender } = renderTerminalTree('sftp:SevasTest:/srv/pg_data', true);
+
+        await waitFor(() => {
+            expect(mockInvoke).toHaveBeenCalledWith('ssh_start_pty', expect.any(Object));
+            expect(listeners['ssh-pty-output']).toBeTypeOf('function');
+        });
+
+        act(() => {
+            listeners['ssh-pty-output']({
+                payload: {
+                    session_id: 'pty-1',
+                    data: '\x1b]7;file://db/srv/pg_data\x07\x1b]133;A\x07',
+                },
+            });
+        });
+
+        mockInvoke.mockClear();
+
+        rerender(
+            <SettingsContext.Provider
+                value={{
+                    settings: {
+                        terminal_height: 240,
+                        terminal_sync_explorer_to_terminal: true,
+                    },
+                    updateSetting: vi.fn(),
+                }}
+            >
+                <SftpProvider>
+                    <HistoryContext.Provider value={{ currentPath: 'sftp:SevasTest:.', navigateTo: vi.fn() }}>
+                        <FileSystemContext.Provider value={{ loadDirectory: vi.fn().mockResolvedValue(true) }}>
+                            <Terminal isOpen={true} onToggle={vi.fn()} />
+                        </FileSystemContext.Provider>
+                    </HistoryContext.Provider>
+                </SftpProvider>
+            </SettingsContext.Provider>
+        );
+
+        await waitFor(() => {
+            expect(mockInvoke).toHaveBeenCalledWith('ssh_write_pty', {
+                sessionId: 'pty-1',
+                data: " cd -- '/home/vitakor'\n",
+            });
+        });
+    });
 });

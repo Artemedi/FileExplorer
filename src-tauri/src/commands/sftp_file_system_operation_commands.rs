@@ -980,8 +980,17 @@ fn load_dir_impl(
         }
     }
 
+    let resolved_dir = if directory == "." {
+        sftp.realpath(Path::new("."))
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.replace('\\', "/")))
+            .unwrap_or_else(|| directory.clone())
+    } else {
+        directory.clone()
+    };
+
     let sftp_directory = SFTPDirectory {
-        sftp_directory: directory,
+        sftp_directory: resolved_dir,
         files,
         directories,
     };
@@ -1515,6 +1524,204 @@ pub async fn set_sftp_permissions(
         sftp.setstat(Path::new(&path), stat)
             .map_err(|e| e.to_string())?;
         Ok(format!("Permissions updated to {:04o}", mode))
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
+}
+
+fn download_sftp_item_impl(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    remote_path: String,
+    local_path: String,
+    is_directory: Option<bool>,
+) -> Result<String, String> {
+    let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+    let stat = sftp
+        .stat(Path::new(&remote_path))
+        .map_err(|e| e.to_string())?;
+    let is_dir = is_directory.unwrap_or_else(|| stat.is_dir());
+
+    if !is_dir {
+        let local = Path::new(&local_path);
+        if let Some(parent) = local.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let mut src = sftp
+            .open(Path::new(&remote_path))
+            .map_err(|e| e.to_string())?;
+        let mut dst = fs::File::create(local).map_err(|e| e.to_string())?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+        dst.flush().map_err(|e| e.to_string())?;
+        return Ok(format!("Downloaded {remote_path} to {local_path}"));
+    }
+
+    let mut stack: Vec<(String, PathBuf, usize)> =
+        vec![(remote_path.clone(), PathBuf::from(&local_path), 0)];
+
+    while let Some((curr_remote, curr_local, depth)) = stack.pop() {
+        if depth > MAX_COPY_DIR_DEPTH {
+            return Err(format!(
+                "Maximum directory download recursion depth ({MAX_COPY_DIR_DEPTH}) exceeded at {curr_remote}"
+            ));
+        }
+        let entries = sftp
+            .readdir(Path::new(&curr_remote))
+            .map_err(|e| e.to_string())?;
+        fs::create_dir_all(&curr_local).map_err(|e| e.to_string())?;
+
+        for (entry_path, entry_stat) in entries {
+            let Some(name_os) = entry_path.file_name() else {
+                continue;
+            };
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            if name == "." || name == ".." || is_sftp_symlink(&entry_stat) {
+                continue;
+            }
+            if let Ok(lstat) = sftp.lstat(&entry_path) {
+                if is_sftp_symlink(&lstat) {
+                    continue;
+                }
+            }
+            let Some(entry_remote) = entry_path.to_str() else {
+                continue;
+            };
+            let child_local = curr_local.join(name);
+            if entry_stat.is_dir() {
+                stack.push((entry_remote.to_string(), child_local, depth + 1));
+            } else if entry_stat.is_file() {
+                let mut src = sftp.open(&entry_path).map_err(|e| e.to_string())?;
+                let mut dst = fs::File::create(&child_local).map_err(|e| e.to_string())?;
+                std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+                dst.flush().map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    Ok(format!(
+        "Downloaded directory {remote_path} to {local_path}"
+    ))
+}
+
+#[tauri::command]
+pub async fn download_sftp_item(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    remote_path: String,
+    local_path: String,
+    is_directory: Option<bool>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        download_sftp_item_impl(
+            host,
+            port,
+            username,
+            password,
+            remote_path,
+            local_path,
+            is_directory,
+        )
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
+}
+
+fn upload_sftp_item_impl(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    local_path: String,
+    remote_path: String,
+    is_directory: Option<bool>,
+) -> Result<String, String> {
+    let local_root = Path::new(&local_path);
+    let meta = fs::symlink_metadata(local_root).map_err(|e| e.to_string())?;
+    let is_dir = is_directory.unwrap_or_else(|| meta.is_dir());
+
+    let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+
+    if !is_dir {
+        let mut src = fs::File::open(local_root).map_err(|e| e.to_string())?;
+        let mut dst = sftp
+            .create(Path::new(&remote_path))
+            .map_err(|e| e.to_string())?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+        dst.flush().map_err(|e| e.to_string())?;
+        return Ok(format!("Uploaded {local_path} to {remote_path}"));
+    }
+
+    let mut stack: Vec<(PathBuf, String, usize)> =
+        vec![(local_root.to_path_buf(), remote_path.clone(), 0)];
+
+    while let Some((curr_local, curr_remote, depth)) = stack.pop() {
+        if depth > MAX_COPY_DIR_DEPTH {
+            return Err(format!(
+                "Maximum directory upload recursion depth ({MAX_COPY_DIR_DEPTH}) exceeded at {}",
+                curr_local.display()
+            ));
+        }
+        let entries = fs::read_dir(&curr_local).map_err(|e| e.to_string())?;
+        if sftp.stat(Path::new(&curr_remote)).is_err() {
+            sftp.mkdir(Path::new(&curr_remote), 0o755)
+                .map_err(|e| e.to_string())?;
+        }
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| e.to_string())?;
+            let entry_meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
+            if entry_meta.file_type().is_symlink() {
+                continue;
+            }
+            let name_os = entry.file_name();
+            let Some(name) = name_os.to_str() else {
+                continue;
+            };
+            let child_remote = format!("{}/{}", curr_remote.trim_end_matches('/'), name);
+            if entry_meta.is_dir() {
+                stack.push((entry.path(), child_remote, depth + 1));
+            } else if entry_meta.is_file() {
+                let mut src = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
+                let mut dst = sftp
+                    .create(Path::new(&child_remote))
+                    .map_err(|e| e.to_string())?;
+                std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
+                dst.flush().map_err(|e| e.to_string())?;
+            }
+        }
+    }
+
+    Ok(format!("Uploaded directory {local_path} to {remote_path}"))
+}
+
+#[tauri::command]
+pub async fn upload_sftp_item(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    local_path: String,
+    remote_path: String,
+    is_directory: Option<bool>,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        upload_sftp_item_impl(
+            host,
+            port,
+            username,
+            password,
+            local_path,
+            remote_path,
+            is_directory,
+        )
     })
     .await
     .map_err(|e| format!("SFTP task join error: {e}"))?

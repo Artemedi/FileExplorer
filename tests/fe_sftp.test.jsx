@@ -23,6 +23,8 @@ vi.mock('../src/utils/NotificationSystem', () => ({
 }));
 
 import SftpProvider, { useSftp } from '../src/providers/SftpProvider';
+import AddSftpConnectionView from '../src/components/sidebar/AddSftpConnectionView';
+import { fireEvent, screen } from '@testing-library/react';
 
 const STORAGE_KEY = 'fileExplorerSftpConnections';
 
@@ -530,5 +532,81 @@ describe('SftpProvider (BUG-007, BUG-026, TP-FE-STATE-01, TP-FE-STATE-06, TP-IPC
             path: '/var/log/app.log',
             targetPath: '/tmp/app.log'
         }));
+    });
+
+    test('downloadSftpItem and uploadSftpItem invoke SFTP transfer commands', async () => {
+        const connections = [
+            { name: 'prod', host: 'sftp.example.com', port: 22, username: 'alice' }
+        ];
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(connections));
+
+        mockInvoke.mockResolvedValue('ok');
+
+        const { getApi } = renderSftpHarness();
+        await waitFor(() => {
+            expect(getApi().sftpConnections).toHaveLength(1);
+        });
+
+        let dlOk;
+        await act(async () => {
+            dlOk = await getApi().downloadSftpItem('sftp:prod:/var/log/app.log', 'C:\\Users\\Alice\\Desktop\\app.log', false);
+        });
+        expect(dlOk).toBe(true);
+        expect(mockInvoke).toHaveBeenCalledWith('download_sftp_item', expect.objectContaining({
+            remotePath: '/var/log/app.log',
+            localPath: 'C:\\Users\\Alice\\Desktop\\app.log',
+            isDirectory: false
+        }));
+
+        mockInvoke.mockClear();
+        let ulOk;
+        await act(async () => {
+            ulOk = await getApi().uploadSftpItem('C:\\Users\\Alice\\Desktop\\app.log', 'sftp:prod:/tmp/app.log', false);
+        });
+        expect(ulOk).toBe(true);
+        expect(mockInvoke).toHaveBeenCalledWith('upload_sftp_item', expect.objectContaining({
+            localPath: 'C:\\Users\\Alice\\Desktop\\app.log',
+            remotePath: '/tmp/app.log',
+            isDirectory: false
+        }));
+    });
+
+    test('AddSftpConnectionView edits an existing SFTP connection and preserves uniqueness check', async () => {
+        const existing = [
+            { name: 'prod', host: '10.0.0.1', port: 22, username: 'alice', authType: 'password', compressionMode: 'auto' },
+            { name: 'stage', host: '10.0.0.2', port: 22, username: 'bob', authType: 'password', compressionMode: 'auto' }
+        ];
+        const onAdd = vi.fn();
+        mockInvoke.mockResolvedValue(null);
+
+        render(
+            <AddSftpConnectionView
+                isOpen={true}
+                onClose={vi.fn()}
+                onAdd={onAdd}
+                existingConnections={existing}
+                initialConnection={existing[0]}
+            />
+        );
+
+        expect(screen.getByText('Edit SFTP Connection')).toBeInTheDocument();
+        expect(screen.getByLabelText('Name')).toHaveValue('prod');
+        expect(screen.getByLabelText('IP / Host')).toHaveValue('10.0.0.1');
+
+        fireEvent.change(screen.getByLabelText('IP / Host'), { target: { value: '10.0.0.99' } });
+        fireEvent.change(screen.getByLabelText('Port'), { target: { value: '2222' } });
+        fireEvent.click(screen.getByRole('button', { name: 'Save' }));
+
+        await waitFor(() => {
+            expect(onAdd).toHaveBeenCalledWith(
+                expect.objectContaining({
+                    name: 'prod',
+                    host: '10.0.0.99',
+                    port: 2222,
+                    username: 'alice'
+                }),
+                'prod'
+            );
+        });
     });
 });
