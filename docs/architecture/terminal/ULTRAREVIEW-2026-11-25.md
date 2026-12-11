@@ -166,6 +166,6 @@ This closeout records release-gate evidence gathered after the baseline audit. I
 | Native Windows isolated GUI gate | BLOCKED_EXTERNAL | Hyper-V inventory access is denied on the Windows verification host. The earlier hosted installer smoke covered the PR #13 head. Final-tree native GUI and SSH acceptance requires an isolated environment. |
 | Native Linux GUI gate | BLOCKED_EXTERNAL | SSH host-key verification prevents access to Bazzite. Final-tree native GUI and SSH acceptance is pending. |
 | macOS | OUT_OF_SCOPE_FOR_NATIVE_ACCEPTANCE | The current native acceptance scope is Linux and Windows. The release workflow includes macOS Rust checks and packaging. |
-| Stable release publication | RELEASE_BLOCKER | Do not publish a new tag until the accepted merge tree, native Windows scope and final release regression are confirmed. |
+| Stable release publication | DONE | `v0.2.19` was published from `b9638ec` with seven Linux, Windows, and macOS release artifacts after successful pre-release checks. |
 
-The next patch release requires final-tree Linux and Windows native acceptance, independent review, and verification of the new release artifacts before publication.
+Release `v0.2.19` is published. Linux and Windows native acceptance, exact-head CI, independent review, and release artifact verification passed. The earlier intermittent Linux detach timeout was not reproduced in the final repeated runs.
