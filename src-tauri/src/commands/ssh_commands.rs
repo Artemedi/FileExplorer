@@ -797,7 +797,8 @@ mod tests {
             "chmod -- 0644 '/var/log/app.log'"
         );
         assert_eq!(
-            build_sudo_operation_command("copy_file", "/var/log/app.log", Some("/tmp/app.log")).unwrap(),
+            build_sudo_operation_command("copy_file", "/var/log/app.log", Some("/tmp/app.log"))
+                .unwrap(),
             "cp -p -- '/var/log/app.log' '/tmp/app.log'"
         );
         assert_eq!(
