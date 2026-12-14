@@ -4,6 +4,7 @@ import { useFileSystem } from './FileSystemProvider';
 import { useHistory } from './HistoryProvider';
 import { useSftp } from './SftpProvider';
 import { useSettings } from './SettingsProvider';
+import { useOperations } from './OperationsProvider';
 import { getDirectoryPath, getFileName, joinPath, normalizePath, isRootPath, isPathOrDescendant } from '../utils/pathUtils';
 import { showNotification, showError, showSuccess, showConfirm } from '../utils/NotificationSystem';
 import { requestConflictResolution } from '../utils/conflictResolver';
@@ -35,6 +36,7 @@ export default function ContextMenuProvider({ children }) {
     const { currentPath } = useHistory();
     const { isSftpPath, parseSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, downloadAndOpenSftpFile } = useSftp();
     const { settings } = useSettings();
+    const { startOperation, updateOperation, finishOperation } = useOperations();
 
     // Check if item is in favorites
     const isInFavorites = useCallback((item) => {
@@ -372,13 +374,21 @@ export default function ContextMenuProvider({ children }) {
                             remainingCutItems.push(item);
                         }
                     } else {
+                        const opId = startOperation({
+                            kind: 'move',
+                            title: fileName,
+                            subtitle: `→ ${destRoot}`,
+                            itemsTotal: 1,
+                        });
                         try {
                             await invoke('rename', {
                                 oldPath: sourcePath,
                                 newPath: destPath
                             });
+                            finishOperation(opId, 'done');
                             anySucceeded = true;
                         } catch (itemError) {
+                            finishOperation(opId, 'error', itemError.message || itemError);
                             console.error(`Failed to move ${sourcePath}:`, itemError);
                             showError(`Failed to move "${fileName}": ${itemError.message || itemError}`);
                             remainingCutItems.push(item);
@@ -456,11 +466,24 @@ export default function ContextMenuProvider({ children }) {
                             if (uploaded) anySucceeded = true;
                         }
                     } else {
-                        await invoke('copy_file_or_dir', {
-                            sourcePath: sourcePath,
-                            destinationPath: destPath
+                        const opId = startOperation({
+                            kind: 'copy',
+                            title: fileName,
+                            subtitle: `→ ${destRoot}`,
+                            itemsTotal: 1,
                         });
-                        anySucceeded = true;
+                        try {
+                            await invoke('copy_file_or_dir', {
+                                sourcePath: sourcePath,
+                                destinationPath: destPath,
+                                ...(opId ? { operationId: opId } : {}),
+                            });
+                            finishOperation(opId, 'done');
+                            anySucceeded = true;
+                        } catch (copyErr) {
+                            finishOperation(opId, 'error', copyErr.message || copyErr);
+                            throw copyErr;
+                        }
                     }
                 }
             }
@@ -484,7 +507,7 @@ export default function ContextMenuProvider({ children }) {
         } finally {
             setIsProcessing(false);
         }
-    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, generateUniqueDestPath]);
+    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, generateUniqueDestPath, startOperation, finishOperation]);
 
     const isDeletingRef = useRef(false);
 
@@ -516,18 +539,40 @@ export default function ContextMenuProvider({ children }) {
             );
 
             setIsProcessing(true);
+            const hasLocalItems = topLevelItems.some((item) => !isSftpPath(item.path));
+            const opId = hasLocalItems
+                ? startOperation({
+                    kind: 'delete',
+                    title: topLevelItems.length === 1
+                        ? (topLevelItems[0].name || getFileName(topLevelItems[0].path))
+                        : `${topLevelItems.length} items`,
+                    subtitle: currentPath || '',
+                    itemsTotal: topLevelItems.length,
+                })
+                : '';
             try {
                 let anyDeleted = false;
+                let doneCount = 0;
                 for (const item of topLevelItems) {
                     const ok = await moveToTrash(item.path, { skipReload: true });
                     if (ok) {
                         anyDeleted = true;
                     }
+                    doneCount += 1;
+                    if (opId && !isSftpPath(item.path)) {
+                        updateOperation(opId, { itemsDone: doneCount, currentItem: item.name });
+                    }
+                }
+                if (opId) {
+                    finishOperation(opId, anyDeleted ? 'done' : 'error');
                 }
                 if (anyDeleted && currentPath) {
                     await loadDirectory(currentPath);
                 }
             } catch (error) {
+                if (opId) {
+                    finishOperation(opId, 'error', error.message || error);
+                }
                 console.error('Delete operation failed:', error);
                 showError(`Failed to delete: ${error.message || error}`);
             } finally {
@@ -536,7 +581,7 @@ export default function ContextMenuProvider({ children }) {
         } finally {
             isDeletingRef.current = false;
         }
-    }, [moveToTrash, settings?.confirm_delete, currentPath, loadDirectory]);
+    }, [moveToTrash, settings?.confirm_delete, currentPath, loadDirectory, isSftpPath, startOperation, updateOperation, finishOperation]);
 
     // Rename item - dispatch event to open rename modal
     const renameItem = useCallback((item) => {
@@ -627,28 +672,41 @@ export default function ContextMenuProvider({ children }) {
             destinationPath = joinPath(currentPath, zipName);
             
             setIsProcessing(true);
+            const opId = startOperation({
+                kind: 'archive',
+                title: getFileName(destinationPath) || zipName,
+                subtitle: `${sourcePaths.length} items`,
+                itemsTotal: sourcePaths.length,
+            });
             try {
                 await invoke('zip', {
                     sourcePaths: sourcePaths,
                     destinationPath: destinationPath
                 });
+                finishOperation(opId, 'done');
 
                 await loadDirectory(currentPath);
                 showSuccess(`Successfully created ${getFileName(destinationPath)}`);
             } catch (error) {
+                finishOperation(opId, 'error', error.message || error);
                 console.error('Zip operation failed:', error);
                 showError(`Failed to create zip: ${error.message || error}`);
             } finally {
                 setIsProcessing(false);
             }
         }
-    }, [currentPath, loadDirectory, isSftpPath, downloadAndOpenSftpFile, parseSftpPath, generateUniqueDestPath]);
+    }, [currentPath, loadDirectory, isSftpPath, downloadAndOpenSftpFile, parseSftpPath, generateUniqueDestPath, startOperation, finishOperation]);
 
     // Unzip item
     const unzipItem = useCallback(async (item) => {
         if (!item.name.toLowerCase().endsWith('.zip')) return;
 
         setIsProcessing(true);
+        const opId = startOperation({
+            kind: 'archive',
+            title: item.name,
+            subtitle: currentPath || '',
+        });
         try {
             if (isSftpPath(item.path)) {
                 // Handle SFTP zip files - download first, then extract
@@ -678,14 +736,16 @@ export default function ContextMenuProvider({ children }) {
                 showSuccess(`Successfully extracted ${item.name}`);
             }
 
+            finishOperation(opId, 'done');
             await loadDirectory(currentPath);
         } catch (error) {
+            finishOperation(opId, 'error', error.message || error);
             console.error('Unzip operation failed:', error);
             showError(`Failed to extract: ${error.message || error}`);
         } finally {
             setIsProcessing(false);
         }
-    }, [currentPath, loadDirectory, isSftpPath, downloadAndOpenSftpFile]);
+    }, [currentPath, loadDirectory, isSftpPath, downloadAndOpenSftpFile, startOperation, finishOperation]);
 
     // Generate hash for a file - VERBESSERT MIT DEBUG
     const generateHash = useCallback(async (item) => {

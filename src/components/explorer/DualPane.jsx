@@ -4,6 +4,7 @@ import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useSettings } from '../../providers/SettingsProvider';
 import { useSftp } from '../../providers/SftpProvider';
+import { useOperations } from '../../providers/OperationsProvider';
 import { useTranslation } from '../../i18n';
 import { getDirectoryPath, isRootPath, joinPath, normalizePath } from '../../utils/pathUtils';
 import { showSuccess, showError, showConfirm, showInfo } from '../../utils/NotificationSystem';
@@ -101,7 +102,8 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
     const committedPaneRef = useRef('left');
     const paneHasDataRef = useRef({ left: false, right: false });
     const { settings } = useSettings();
-    const { isSftpPath, loadSftpDirectory, copySftpItem, downloadSftpItem, uploadSftpItem } = useSftp();
+    const { isSftpPath, loadSftpDirectory, copySftpItem, moveSftpItem, deleteSftpItem, downloadSftpItem, uploadSftpItem } = useSftp();
+    const { startOperation, finishOperation } = useOperations();
     const { t } = useTranslation();
 
     const [activePane, setActivePane] = useState('left');
@@ -312,14 +314,43 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
                 const source = JSON.parse(raw);
                 if (source && source.path) {
                     const dest = joinPath(targetDir, source.name);
-                    const isSftp = isSftpPath(source.path) || isSftpPath(dest);
+                    const sourceIsSftp = isSftpPath(source.path);
+                    const destIsSftp = isSftpPath(dest);
+                    const isSftp = sourceIsSftp || destIsSftp;
                     if (!isSameNormalizedPath(source.path, dest, isSftp)) {
-                        await invoke('copy_file_or_dir', {
-                            sourcePath: source.path,
-                            destinationPath: dest
-                        });
-                        showSuccess(`${t('common.success')}: ${source.name}`);
-                        refresh();
+                        if (sourceIsSftp || destIsSftp) {
+                            let ok = false;
+                            if (sourceIsSftp && destIsSftp) {
+                                ok = await copySftpItem(source.path, dest, Boolean(source.isDirectory));
+                            } else if (sourceIsSftp && !destIsSftp) {
+                                ok = await downloadSftpItem(source.path, dest, Boolean(source.isDirectory));
+                            } else {
+                                ok = await uploadSftpItem(source.path, dest, Boolean(source.isDirectory));
+                            }
+                            if (ok) {
+                                refresh();
+                            }
+                        } else {
+                            const opId = startOperation({
+                                kind: 'copy',
+                                title: source.name,
+                                subtitle: `→ ${targetDir}`,
+                                itemsTotal: 1,
+                            });
+                            try {
+                                await invoke('copy_file_or_dir', {
+                                    sourcePath: source.path,
+                                    destinationPath: dest,
+                                    ...(opId ? { operationId: opId } : {}),
+                                });
+                                finishOperation(opId, 'done');
+                            } catch (copyErr) {
+                                finishOperation(opId, 'error', copyErr?.message || copyErr);
+                                throw copyErr;
+                            }
+                            showSuccess(`${t('common.success')}: ${source.name}`);
+                            refresh();
+                        }
                     }
                     return;
                 }
@@ -335,14 +366,32 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
                 const f = e.dataTransfer.files[i];
                 if (f.path) {
                     const dest = joinPath(targetDir, f.name);
-                    const isSftp = isSftpPath(f.path) || isSftpPath(dest);
-                    if (isSameNormalizedPath(f.path, dest, isSftp)) continue;
+                    const destIsSftp = isSftpPath(dest);
+                    if (isSameNormalizedPath(f.path, dest, destIsSftp)) continue;
                     try {
-                        await invoke('copy_file_or_dir', {
-                            sourcePath: f.path,
-                            destinationPath: dest
-                        });
-                        count++;
+                        if (destIsSftp) {
+                            const ok = await uploadSftpItem(f.path, dest);
+                            if (ok) count++;
+                        } else {
+                            const opId = startOperation({
+                                kind: 'copy',
+                                title: f.name,
+                                subtitle: `→ ${targetDir}`,
+                                itemsTotal: 1,
+                            });
+                            try {
+                                await invoke('copy_file_or_dir', {
+                                    sourcePath: f.path,
+                                    destinationPath: dest,
+                                    ...(opId ? { operationId: opId } : {}),
+                                });
+                                finishOperation(opId, 'done');
+                                count++;
+                            } catch (err) {
+                                finishOperation(opId, 'error', err?.message || err);
+                                throw err;
+                            }
+                        }
                     } catch (err) {
                         console.error('File drop copy failed:', err);
                         showError(`${t('common.error')}: ${f.name}`);
@@ -467,11 +516,24 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
                         if (ok) copied++;
                     }
                 } else {
-                    await invoke('copy_file_or_dir', {
-                        sourcePath: item.path,
-                        destinationPath: dest
+                    const opId = startOperation({
+                        kind: 'copy',
+                        title: item.name,
+                        subtitle: `→ ${targetDir}`,
+                        itemsTotal: 1,
                     });
-                    copied++;
+                    try {
+                        await invoke('copy_file_or_dir', {
+                            sourcePath: item.path,
+                            destinationPath: dest,
+                            ...(opId ? { operationId: opId } : {}),
+                        });
+                        finishOperation(opId, 'done');
+                        copied++;
+                    } catch (copyErr) {
+                        finishOperation(opId, 'error', copyErr?.message || copyErr);
+                        throw copyErr;
+                    }
                 }
             } catch (e) {
                 console.error('Copy failed:', e);
@@ -511,18 +573,54 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
         for (const item of sourceItems) {
             try {
                 const dest = joinPath(targetDir, item.name);
-                if (isSameNormalizedPath(item.path, dest, isSftpPath(item.path) || isSftpPath(dest))) {
+                const sourceIsSftp = isSftpPath(item.path);
+                const destIsSftp = isSftpPath(dest);
+                if (isSameNormalizedPath(item.path, dest, sourceIsSftp || destIsSftp)) {
                     continue;
                 }
-                try {
-                    await invoke('rename', { oldPath: item.path, newPath: dest });
-                } catch (_) {
-                    await invoke('copy_file_or_dir', { sourcePath: item.path, destinationPath: dest });
-                    if (!isSameNormalizedPath(item.path, dest, isSftpPath(item.path) || isSftpPath(dest))) {
+                const itemIsDir = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
+                if (sourceIsSftp && destIsSftp) {
+                    const ok = await moveSftpItem(item.path, dest, itemIsDir);
+                    if (ok) moved++;
+                } else if (sourceIsSftp && !destIsSftp) {
+                    const ok = await downloadSftpItem(item.path, dest, itemIsDir);
+                    if (ok) {
+                        const deleted = await deleteSftpItem(item.path, itemIsDir);
+                        if (deleted) moved++;
+                    }
+                } else if (!sourceIsSftp && destIsSftp) {
+                    const ok = await uploadSftpItem(item.path, dest, itemIsDir);
+                    if (ok) {
                         await invoke('move_to_trash', { path: item.path });
+                        moved++;
+                    }
+                } else {
+                    const opId = startOperation({
+                        kind: 'move',
+                        title: item.name,
+                        subtitle: `→ ${targetDir}`,
+                        itemsTotal: 1,
+                    });
+                    try {
+                        try {
+                            await invoke('rename', { oldPath: item.path, newPath: dest });
+                        } catch (_) {
+                            await invoke('copy_file_or_dir', {
+                                sourcePath: item.path,
+                                destinationPath: dest,
+                                ...(opId ? { operationId: opId } : {}),
+                            });
+                            if (!isSameNormalizedPath(item.path, dest, false)) {
+                                await invoke('move_to_trash', { path: item.path });
+                            }
+                        }
+                        finishOperation(opId, 'done');
+                        moved++;
+                    } catch (moveErr) {
+                        finishOperation(opId, 'error', moveErr?.message || moveErr);
+                        throw moveErr;
                     }
                 }
-                moved++;
             } catch (e) {
                 console.error('Move failed:', e);
                 showError(`${t('common.error')}: ${item.name}`);
@@ -547,18 +645,41 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
 
         if (!sourceItems || sourceItems.length === 0) return;
 
+        const hasSftp = sourceItems.some((item) => isSftpPath(item.path));
         const itemNames = sourceItems.map(item => item.name).join(', ');
-        const confirmMessage = `Are you sure you want to move ${sourceItems.length === 1 ? itemNames : `${sourceItems.length} items`} to trash?`;
-        const shouldDelete = await showConfirm(confirmMessage, 'Move to Trash');
+        const targetSummary = sourceItems.length === 1 ? itemNames : `${sourceItems.length} items`;
+        const confirmMessage = hasSftp
+            ? `Are you sure you want to permanently delete ${targetSummary} from SFTP?`
+            : `Are you sure you want to move ${targetSummary} to trash?`;
+        const confirmTitle = hasSftp ? 'Delete from SFTP' : 'Move to Trash';
+        const shouldDelete = await showConfirm(confirmMessage, confirmTitle);
         if (!shouldDelete) return;
 
         let deleted = 0;
         for (const item of sourceItems) {
             try {
-                await invoke('move_to_trash', { path: item.path });
-                deleted++;
+                if (isSftpPath(item.path)) {
+                    const itemIsDir = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
+                    const ok = await deleteSftpItem(item.path, itemIsDir);
+                    if (ok) deleted++;
+                } else {
+                    const opId = startOperation({
+                        kind: 'delete',
+                        title: item.name,
+                        subtitle: currentDir || '',
+                        itemsTotal: 1,
+                    });
+                    try {
+                        await invoke('move_to_trash', { path: item.path });
+                        finishOperation(opId, 'done');
+                        deleted++;
+                    } catch (delErr) {
+                        finishOperation(opId, 'error', delErr?.message || delErr);
+                        throw delErr;
+                    }
+                }
             } catch (err) {
-                console.error('Failed to move to trash:', err);
+                console.error('Failed to delete item:', err);
                 showError(`${t('common.error')}: ${item.name}`);
             }
         }

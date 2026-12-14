@@ -137,6 +137,14 @@ pub fn build_sudo_operation_command(
     }
 }
 
+fn append_capped(out: &mut Vec<u8>, chunk: &[u8], cap: usize) {
+    let remaining = cap.saturating_sub(out.len());
+    if remaining > 0 {
+        let take = chunk.len().min(remaining);
+        out.extend_from_slice(&chunk[..take]);
+    }
+}
+
 fn read_channel_stream_capped<R: Read>(mut reader: R, cap: usize) -> Result<String, String> {
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -145,13 +153,97 @@ fn read_channel_stream_capped<R: Read>(mut reader: R, cap: usize) -> Result<Stri
         if n == 0 {
             break;
         }
-        let remaining = cap.saturating_sub(out.len());
-        if remaining > 0 {
-            let take = n.min(remaining);
-            out.extend_from_slice(&buf[..take]);
-        }
+        append_capped(&mut out, &buf[..n], cap);
     }
     Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+fn read_nonblocking_chunk<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    out: &mut Vec<u8>,
+    cap: usize,
+    eof_flag: &mut bool,
+    progressed: &mut bool,
+) -> Result<(), String> {
+    if *eof_flag {
+        return Ok(());
+    }
+    match reader.read(buf) {
+        Ok(0) => {
+            *eof_flag = true;
+        }
+        Ok(n) => {
+            *progressed = true;
+            append_capped(out, &buf[..n], cap);
+        }
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+            ) => {}
+        Err(e) => return Err(e.to_string()),
+    }
+    Ok(())
+}
+
+/// Reads stdout and stderr concurrently in non-blocking mode to avoid 30s idle timeouts
+/// and SSH window deadlocks when one stream produces large output.
+fn read_channel_streams_nonblocking(
+    session: &ssh2::Session,
+    channel: &mut ssh2::Channel,
+    cap: usize,
+) -> Result<(String, String), String> {
+    session.set_blocking(false);
+    let mut stdout_bytes = Vec::new();
+    let mut stderr_bytes = Vec::new();
+    let mut stdout_eof = false;
+    let mut stderr_eof = false;
+    let mut buf = [0u8; 8192];
+
+    let read_res: Result<(), String> = (|| {
+        loop {
+            let mut progressed = false;
+            read_nonblocking_chunk(
+                channel,
+                &mut buf,
+                &mut stdout_bytes,
+                cap,
+                &mut stdout_eof,
+                &mut progressed,
+            )?;
+            {
+                let mut stderr = channel.stderr();
+                read_nonblocking_chunk(
+                    &mut stderr,
+                    &mut buf,
+                    &mut stderr_bytes,
+                    cap,
+                    &mut stderr_eof,
+                    &mut progressed,
+                )?;
+            }
+
+            if stdout_eof && stderr_eof && channel.eof() {
+                break;
+            }
+            if !progressed {
+                if channel.eof() && stdout_eof && stderr_eof {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        Ok(())
+    })();
+
+    session.set_blocking(true);
+    read_res?;
+
+    Ok((
+        String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        String::from_utf8_lossy(&stderr_bytes).into_owned(),
+    ))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -181,7 +273,7 @@ pub async fn ssh_execute_command(
     tokio::task::spawn_blocking(move || {
         let options = resolve_ssh_profile(&host, port, &username, overrides);
         let session =
-            connect_authenticated_ssh_session(&host, port, &username, password, &options, false)?;
+            connect_authenticated_ssh_session(&host, port, &username, password, &options, true)?;
         let mut channel = session.channel_session().map_err(|e| e.to_string())?;
 
         let full_cmd = match working_dir
@@ -194,8 +286,8 @@ pub async fn ssh_execute_command(
         };
 
         channel.exec(&full_cmd).map_err(|e| e.to_string())?;
-        let stdout = read_channel_stream_capped(&mut channel, MAX_SSH_COMMAND_OUTPUT_BYTES)?;
-        let stderr = read_channel_stream_capped(channel.stderr(), MAX_SSH_COMMAND_OUTPUT_BYTES)?;
+        let (stdout, stderr) =
+            read_channel_streams_nonblocking(&session, &mut channel, MAX_SSH_COMMAND_OUTPUT_BYTES)?;
         let _ = channel.wait_close();
         let exit_code = channel.exit_status().unwrap_or(0);
 
@@ -242,7 +334,7 @@ pub async fn ssh_sudo_exec(
     tokio::task::spawn_blocking(move || {
         let options = resolve_ssh_profile(&host, port, &username, overrides);
         let session =
-            connect_authenticated_ssh_session(&host, port, &username, password, &options, false)?;
+            connect_authenticated_ssh_session(&host, port, &username, password, &options, true)?;
         let mut channel = session.channel_session().map_err(|e| e.to_string())?;
 
         // Pass sudo password strictly on stdin; never embed it in CLI arguments.
@@ -260,8 +352,8 @@ pub async fn ssh_sudo_exec(
         let _ = channel.flush();
         let _ = channel.send_eof();
 
-        let stdout = read_channel_stream_capped(&mut channel, MAX_SSH_COMMAND_OUTPUT_BYTES)?;
-        let stderr = read_channel_stream_capped(channel.stderr(), MAX_SSH_COMMAND_OUTPUT_BYTES)?;
+        let (stdout, stderr) =
+            read_channel_streams_nonblocking(&session, &mut channel, MAX_SSH_COMMAND_OUTPUT_BYTES)?;
         let _ = channel.wait_close();
         let exit_code = channel.exit_status().unwrap_or(-1);
 
@@ -914,5 +1006,92 @@ mod tests {
         assert!(is_already_compressed_extension("photo.JPG"));
         assert!(!is_already_compressed_extension("/var/log/syslog"));
         assert!(!is_already_compressed_extension("disk.img"));
+    }
+
+    #[test]
+    fn test_append_capped_and_nonblocking_chunk_draining() {
+        let mut out = Vec::new();
+        append_capped(&mut out, b"hello ", 8);
+        append_capped(&mut out, b"world!", 8);
+        assert_eq!(String::from_utf8_lossy(&out), "hello wo");
+
+        struct WouldBlockThenData {
+            step: usize,
+        }
+        impl Read for WouldBlockThenData {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.step {
+                    0 => {
+                        self.step += 1;
+                        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                    }
+                    1 => {
+                        self.step += 1;
+                        let data = b"chunk-1 ";
+                        buf[..data.len()].copy_from_slice(data);
+                        Ok(data.len())
+                    }
+                    2 => {
+                        self.step += 1;
+                        let data = b"chunk-2";
+                        buf[..data.len()].copy_from_slice(data);
+                        Ok(data.len())
+                    }
+                    _ => Ok(0),
+                }
+            }
+        }
+
+        let mut reader = WouldBlockThenData { step: 0 };
+        let mut buf = [0u8; 32];
+        let mut collected = Vec::new();
+        let mut eof = false;
+
+        let mut progressed = false;
+        read_nonblocking_chunk(
+            &mut reader,
+            &mut buf,
+            &mut collected,
+            10,
+            &mut eof,
+            &mut progressed,
+        )
+        .unwrap();
+        assert!(!progressed);
+        assert!(!eof);
+
+        read_nonblocking_chunk(
+            &mut reader,
+            &mut buf,
+            &mut collected,
+            10,
+            &mut eof,
+            &mut progressed,
+        )
+        .unwrap();
+        assert!(progressed);
+        assert!(!eof);
+
+        read_nonblocking_chunk(
+            &mut reader,
+            &mut buf,
+            &mut collected,
+            10,
+            &mut eof,
+            &mut progressed,
+        )
+        .unwrap();
+        assert_eq!(collected, b"chunk-1 ch");
+
+        read_nonblocking_chunk(
+            &mut reader,
+            &mut buf,
+            &mut collected,
+            10,
+            &mut eof,
+            &mut progressed,
+        )
+        .unwrap();
+        assert!(eof);
     }
 }

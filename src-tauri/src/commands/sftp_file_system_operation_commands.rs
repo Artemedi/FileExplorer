@@ -13,7 +13,8 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{compiler_fence, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock, RwLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tauri::Emitter;
 
 const SFTP_TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SFTP_SSH_SESSION_TIMEOUT_MS: u32 = 30_000;
@@ -29,6 +30,45 @@ const MAX_PREVIEW_PDF_BYTES: usize = 12 * 1024 * 1024; // 12 MiB max for PDF pre
 const MAX_PREVIEW_HEAD_BYTES: usize = 256 * 1024; // 256 KiB head for MIME & text preview
 const MAX_COPY_DIR_DEPTH: usize = 64;
 const SFTP_TEMP_RETENTION_TTL: Duration = Duration::from_secs(60 * 60); // 1 hour
+const TRANSFER_BUFFER_BYTES: usize = 256 * 1024; // 256 KiB streaming buffer
+const PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct OperationProgressPayload {
+    pub operation_id: String,
+    pub bytes_done: u64,
+    pub bytes_total: Option<u64>,
+    pub items_done: u64,
+    pub items_total: Option<u64>,
+    pub current_item: Option<String>,
+}
+
+pub(crate) fn emit_operation_progress(app: &tauri::AppHandle, payload: OperationProgressPayload) {
+    let _ = app.emit_to("main", "operation-progress", payload);
+}
+
+pub(crate) fn copy_stream_with_progress<R: Read, W: Write, F>(
+    reader: &mut R,
+    writer: &mut W,
+    mut on_chunk: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64),
+{
+    let mut buf = vec![0u8; TRANSFER_BUFFER_BYTES];
+    let mut copied = 0u64;
+    loop {
+        let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
+        copied = copied.saturating_add(n as u64);
+        on_chunk(n as u64);
+    }
+    writer.flush().map_err(|e| e.to_string())?;
+    Ok(copied)
+}
 
 const SFTP_TEMP_COUNTER_INIT: u64 = 1;
 const KEYRING_SERVICE: &str = "explr-sftp";
@@ -920,6 +960,18 @@ fn connect_to_sftp_via_password(
     connect_to_sftp_with_options(host, port, username, password, &options)
 }
 
+fn connect_to_sftp_with_keepalive(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+) -> Result<Sftp, String> {
+    let options = resolve_ssh_profile(&host, port, &username, SshAuthOptions::default());
+    let session =
+        connect_authenticated_ssh_session(&host, port, &username, password, &options, true)?;
+    session.sftp().map_err(|e| e.to_string())
+}
+
 #[allow(dead_code)]
 fn connect_to_sftp(
     host: String,
@@ -985,7 +1037,17 @@ fn load_dir_impl(
             })
         });
 
-        if stat.is_dir() {
+        let resolved_is_dir = if stat.is_dir() {
+            true
+        } else if is_symlink {
+            sftp.stat(Path::new(&normalized))
+                .map(|target| target.is_dir())
+                .unwrap_or(false)
+        } else {
+            false
+        };
+
+        if resolved_is_dir {
             directories.push(normalized.clone());
             directory_entries.push(SftpEntry {
                 path: normalized,
@@ -1300,6 +1362,22 @@ pub async fn create_directory_sftp(
     .map_err(|e| format!("SFTP task join error: {e}"))?
 }
 
+pub fn validate_delete_directory_target(path: &str) -> Result<String, String> {
+    let normalized = path.trim().replace('\\', "/");
+    if normalized.is_empty() || normalized.contains('\0') {
+        return Err("Directory path cannot be empty".to_string());
+    }
+    let trimmed = if normalized.len() > 1 {
+        normalized.trim_end_matches('/')
+    } else {
+        normalized.as_str()
+    };
+    if trimmed.is_empty() || trimmed == "/" || trimmed == "." || trimmed == ".." {
+        return Err("Refusing to delete root or relative directory".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
 fn delete_directory_sftp_impl(
     host: String,
     port: u16,
@@ -1307,9 +1385,68 @@ fn delete_directory_sftp_impl(
     password: String,
     directory_path: String,
 ) -> Result<String, String> {
-    let sftp = connect_to_sftp_via_password(host, port, username, password)?;
-    sftp.rmdir(directory_path.as_ref())
-        .map_err(|e| e.to_string())?;
+    let root_dir = validate_delete_directory_target(&directory_path)?;
+    let sftp = connect_to_sftp_with_keepalive(host, port, username, password)?;
+
+    let mut to_visit: Vec<(String, usize)> = vec![(root_dir.clone(), 0)];
+    let mut dirs_to_remove: Vec<String> = Vec::new();
+
+    while let Some((curr_dir, depth)) = to_visit.pop() {
+        if depth > MAX_COPY_DIR_DEPTH {
+            return Err(format!(
+                "Maximum directory delete recursion depth ({MAX_COPY_DIR_DEPTH}) exceeded at {curr_dir}"
+            ));
+        }
+        let entries = sftp
+            .readdir(Path::new(&curr_dir))
+            .map_err(|e| e.to_string())?;
+
+        for (entry_path, stat) in entries {
+            let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if name == "." || name == ".." {
+                continue;
+            }
+            let Some(raw_str) = entry_path.to_str() else {
+                return Err(format!(
+                    "Non-UTF-8 path encountered while deleting SFTP directory: {entry_path:?}"
+                ));
+            };
+            let entry_remote = raw_str.replace('\\', "/");
+            let remote_path = Path::new(&entry_remote);
+
+            let is_link = is_sftp_symlink(&stat)
+                || sftp
+                    .lstat(remote_path)
+                    .map(|l| is_sftp_symlink(&l))
+                    .unwrap_or(false);
+            if is_link {
+                // Never follow symlinks during recursive delete; unlink the symlink itself.
+                sftp.unlink(remote_path).map_err(|e| e.to_string())?;
+                continue;
+            }
+
+            let is_dir = if stat.perm.is_some() {
+                stat.is_dir()
+            } else {
+                sftp.stat(remote_path).map(|s| s.is_dir()).unwrap_or(false)
+            };
+
+            if is_dir {
+                to_visit.push((entry_remote, depth + 1));
+            } else {
+                sftp.unlink(remote_path).map_err(|e| e.to_string())?;
+            }
+        }
+
+        dirs_to_remove.push(curr_dir);
+    }
+
+    for dir in dirs_to_remove.into_iter().rev() {
+        sftp.rmdir(Path::new(&dir)).map_err(|e| e.to_string())?;
+    }
+
     Ok(format!("Directory deleted at: {directory_path}"))
 }
 
@@ -1549,12 +1686,13 @@ pub async fn set_sftp_permissions(
         };
         sftp.setstat(Path::new(&path), stat)
             .map_err(|e| e.to_string())?;
-        Ok(format!("Permissions updated to {:04o}", mode))
+        Ok(format!("Permissions updated to {mode:04o}"))
     })
     .await
     .map_err(|e| format!("SFTP task join error: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn download_sftp_item_impl(
     host: String,
     port: u16,
@@ -1563,14 +1701,30 @@ fn download_sftp_item_impl(
     remote_path: String,
     local_path: String,
     is_directory: Option<bool>,
+    app: Option<&tauri::AppHandle>,
+    operation_id: Option<&str>,
 ) -> Result<String, String> {
-    let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+    let sftp = connect_to_sftp_with_keepalive(host, port, username, password)?;
+    let normalized_root = remote_path.trim().replace('\\', "/");
     let stat = sftp
-        .stat(Path::new(&remote_path))
+        .stat(Path::new(&normalized_root))
         .map_err(|e| e.to_string())?;
-    let is_dir = is_directory.unwrap_or_else(|| stat.is_dir());
+    let is_dir = if stat.perm.is_some() {
+        stat.is_dir()
+    } else {
+        is_directory.unwrap_or(false)
+    };
+
+    let mut bytes_done = 0u64;
+    let mut items_done = 0u64;
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
 
     if !is_dir {
+        let total_bytes = stat.size;
+        let file_name = Path::new(&normalized_root)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
         let local = Path::new(&local_path);
         if let Some(parent) = local.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1578,16 +1732,46 @@ fn download_sftp_item_impl(
             }
         }
         let mut src = sftp
-            .open(Path::new(&remote_path))
+            .open(Path::new(&normalized_root))
             .map_err(|e| e.to_string())?;
         let mut dst = fs::File::create(local).map_err(|e| e.to_string())?;
-        std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
-        dst.flush().map_err(|e| e.to_string())?;
+        copy_stream_with_progress(&mut src, &mut dst, |chunk| {
+            bytes_done = bytes_done.saturating_add(chunk);
+            if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    emit_operation_progress(
+                        app_handle,
+                        OperationProgressPayload {
+                            operation_id: op_id.to_string(),
+                            bytes_done,
+                            bytes_total: total_bytes,
+                            items_done: 0,
+                            items_total: Some(1),
+                            current_item: file_name.clone(),
+                        },
+                    );
+                }
+            }
+        })?;
+        if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+            emit_operation_progress(
+                app_handle,
+                OperationProgressPayload {
+                    operation_id: op_id.to_string(),
+                    bytes_done,
+                    bytes_total: total_bytes.or(Some(bytes_done)),
+                    items_done: 1,
+                    items_total: Some(1),
+                    current_item: file_name,
+                },
+            );
+        }
         return Ok(format!("Downloaded {remote_path} to {local_path}"));
     }
 
     let mut stack: Vec<(String, PathBuf, usize)> =
-        vec![(remote_path.clone(), PathBuf::from(&local_path), 0)];
+        vec![(normalized_root, PathBuf::from(&local_path), 0)];
 
     while let Some((curr_remote, curr_local, depth)) = stack.pop() {
         if depth > MAX_COPY_DIR_DEPTH {
@@ -1610,24 +1794,83 @@ fn download_sftp_item_impl(
             if name == "." || name == ".." || is_sftp_symlink(&entry_stat) {
                 continue;
             }
-            if let Ok(lstat) = sftp.lstat(&entry_path) {
+            let Some(raw_entry_remote) = entry_path.to_str() else {
+                continue;
+            };
+            let entry_remote = raw_entry_remote.replace('\\', "/");
+            let entry_remote_path = Path::new(&entry_remote);
+            if let Ok(lstat) = sftp.lstat(entry_remote_path) {
                 if is_sftp_symlink(&lstat) {
                     continue;
                 }
             }
-            let Some(entry_remote) = entry_path.to_str() else {
-                continue;
+            let (child_is_dir, child_is_file) = if entry_stat.is_dir() || entry_stat.is_file() {
+                (entry_stat.is_dir(), entry_stat.is_file())
+            } else if let Ok(resolved) = sftp.stat(entry_remote_path) {
+                (resolved.is_dir(), resolved.is_file())
+            } else {
+                (false, false)
             };
+
             let child_local = curr_local.join(name);
-            if entry_stat.is_dir() {
-                stack.push((entry_remote.to_string(), child_local, depth + 1));
-            } else if entry_stat.is_file() {
-                let mut src = sftp.open(&entry_path).map_err(|e| e.to_string())?;
+            if child_is_dir {
+                stack.push((entry_remote, child_local, depth + 1));
+            } else if child_is_file {
+                let current_name = Some(name.to_string());
+                let mut src = sftp.open(entry_remote_path).map_err(|e| e.to_string())?;
                 let mut dst = fs::File::create(&child_local).map_err(|e| e.to_string())?;
-                std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
-                dst.flush().map_err(|e| e.to_string())?;
+                copy_stream_with_progress(&mut src, &mut dst, |chunk| {
+                    bytes_done = bytes_done.saturating_add(chunk);
+                    if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                            last_emit = Instant::now();
+                            emit_operation_progress(
+                                app_handle,
+                                OperationProgressPayload {
+                                    operation_id: op_id.to_string(),
+                                    bytes_done,
+                                    bytes_total: None,
+                                    items_done,
+                                    items_total: None,
+                                    current_item: current_name.clone(),
+                                },
+                            );
+                        }
+                    }
+                })?;
+                items_done = items_done.saturating_add(1);
+                if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        emit_operation_progress(
+                            app_handle,
+                            OperationProgressPayload {
+                                operation_id: op_id.to_string(),
+                                bytes_done,
+                                bytes_total: None,
+                                items_done,
+                                items_total: None,
+                                current_item: current_name,
+                            },
+                        );
+                    }
+                }
             }
         }
+    }
+
+    if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+        emit_operation_progress(
+            app_handle,
+            OperationProgressPayload {
+                operation_id: op_id.to_string(),
+                bytes_done,
+                bytes_total: Some(bytes_done),
+                items_done,
+                items_total: Some(items_done),
+                current_item: None,
+            },
+        );
     }
 
     Ok(format!(
@@ -1635,8 +1878,10 @@ fn download_sftp_item_impl(
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn download_sftp_item(
+    app: tauri::AppHandle,
     host: String,
     port: u16,
     username: String,
@@ -1644,6 +1889,7 @@ pub async fn download_sftp_item(
     remote_path: String,
     local_path: String,
     is_directory: Option<bool>,
+    operation_id: Option<String>,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         download_sftp_item_impl(
@@ -1654,12 +1900,15 @@ pub async fn download_sftp_item(
             remote_path,
             local_path,
             is_directory,
+            Some(&app),
+            operation_id.as_deref(),
         )
     })
     .await
     .map_err(|e| format!("SFTP task join error: {e}"))?
 }
 
+#[allow(clippy::too_many_arguments)]
 fn upload_sftp_item_impl(
     host: String,
     port: u16,
@@ -1668,20 +1917,60 @@ fn upload_sftp_item_impl(
     local_path: String,
     remote_path: String,
     is_directory: Option<bool>,
+    app: Option<&tauri::AppHandle>,
+    operation_id: Option<&str>,
 ) -> Result<String, String> {
     let local_root = Path::new(&local_path);
     let meta = fs::symlink_metadata(local_root).map_err(|e| e.to_string())?;
     let is_dir = is_directory.unwrap_or_else(|| meta.is_dir());
 
-    let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+    let sftp = connect_to_sftp_with_keepalive(host, port, username, password)?;
+    let mut bytes_done = 0u64;
+    let mut items_done = 0u64;
+    let mut last_emit = Instant::now() - PROGRESS_EMIT_INTERVAL;
 
     if !is_dir {
+        let total_bytes = Some(meta.len());
+        let file_name = local_root
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string);
         let mut src = fs::File::open(local_root).map_err(|e| e.to_string())?;
         let mut dst = sftp
             .create(Path::new(&remote_path))
             .map_err(|e| e.to_string())?;
-        std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
-        dst.flush().map_err(|e| e.to_string())?;
+        copy_stream_with_progress(&mut src, &mut dst, |chunk| {
+            bytes_done = bytes_done.saturating_add(chunk);
+            if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                    last_emit = Instant::now();
+                    emit_operation_progress(
+                        app_handle,
+                        OperationProgressPayload {
+                            operation_id: op_id.to_string(),
+                            bytes_done,
+                            bytes_total: total_bytes,
+                            items_done: 0,
+                            items_total: Some(1),
+                            current_item: file_name.clone(),
+                        },
+                    );
+                }
+            }
+        })?;
+        if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+            emit_operation_progress(
+                app_handle,
+                OperationProgressPayload {
+                    operation_id: op_id.to_string(),
+                    bytes_done,
+                    bytes_total: total_bytes,
+                    items_done: 1,
+                    items_total: Some(1),
+                    current_item: file_name,
+                },
+            );
+        }
         return Ok(format!("Uploaded {local_path} to {remote_path}"));
     }
 
@@ -1715,21 +2004,72 @@ fn upload_sftp_item_impl(
             if entry_meta.is_dir() {
                 stack.push((entry.path(), child_remote, depth + 1));
             } else if entry_meta.is_file() {
+                let current_name = Some(name.to_string());
                 let mut src = fs::File::open(entry.path()).map_err(|e| e.to_string())?;
                 let mut dst = sftp
                     .create(Path::new(&child_remote))
                     .map_err(|e| e.to_string())?;
-                std::io::copy(&mut src, &mut dst).map_err(|e| e.to_string())?;
-                dst.flush().map_err(|e| e.to_string())?;
+                copy_stream_with_progress(&mut src, &mut dst, |chunk| {
+                    bytes_done = bytes_done.saturating_add(chunk);
+                    if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                            last_emit = Instant::now();
+                            emit_operation_progress(
+                                app_handle,
+                                OperationProgressPayload {
+                                    operation_id: op_id.to_string(),
+                                    bytes_done,
+                                    bytes_total: None,
+                                    items_done,
+                                    items_total: None,
+                                    current_item: current_name.clone(),
+                                },
+                            );
+                        }
+                    }
+                })?;
+                items_done = items_done.saturating_add(1);
+                if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        emit_operation_progress(
+                            app_handle,
+                            OperationProgressPayload {
+                                operation_id: op_id.to_string(),
+                                bytes_done,
+                                bytes_total: None,
+                                items_done,
+                                items_total: None,
+                                current_item: current_name,
+                            },
+                        );
+                    }
+                }
             }
         }
+    }
+
+    if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+        emit_operation_progress(
+            app_handle,
+            OperationProgressPayload {
+                operation_id: op_id.to_string(),
+                bytes_done,
+                bytes_total: Some(bytes_done),
+                items_done,
+                items_total: Some(items_done),
+                current_item: None,
+            },
+        );
     }
 
     Ok(format!("Uploaded directory {local_path} to {remote_path}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 #[tauri::command]
 pub async fn upload_sftp_item(
+    app: tauri::AppHandle,
     host: String,
     port: u16,
     username: String,
@@ -1737,6 +2077,7 @@ pub async fn upload_sftp_item(
     local_path: String,
     remote_path: String,
     is_directory: Option<bool>,
+    operation_id: Option<String>,
 ) -> Result<String, String> {
     tokio::task::spawn_blocking(move || {
         upload_sftp_item_impl(
@@ -1747,6 +2088,8 @@ pub async fn upload_sftp_item(
             local_path,
             remote_path,
             is_directory,
+            Some(&app),
+            operation_id.as_deref(),
         )
     })
     .await
@@ -2512,6 +2855,24 @@ mod unit_tests {
         assert!(
             resolve_sftp_password("sftp.example.internal", 2222, "alice", String::new()).is_err()
         );
+    }
+
+    #[test]
+    fn test_validate_delete_directory_target() {
+        assert_eq!(
+            validate_delete_directory_target("/home/user/ExportTwink/export_1/").unwrap(),
+            "/home/user/ExportTwink/export_1"
+        );
+        assert_eq!(
+            validate_delete_directory_target(r"\var\tmp\dir\").unwrap(),
+            "/var/tmp/dir"
+        );
+        assert!(validate_delete_directory_target("").is_err());
+        assert!(validate_delete_directory_target("   ").is_err());
+        assert!(validate_delete_directory_target("/").is_err());
+        assert!(validate_delete_directory_target(".").is_err());
+        assert!(validate_delete_directory_target("..").is_err());
+        assert!(validate_delete_directory_target("/tmp/bad\0dir").is_err());
     }
 }
 

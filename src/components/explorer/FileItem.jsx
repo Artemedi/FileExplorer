@@ -8,6 +8,7 @@ import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useContextMenu } from '../../providers/ContextMenuProvider';
 import { useSettings } from '../../providers/SettingsProvider';
+import { useOperations } from '../../providers/OperationsProvider';
 import { showError, showSuccess } from '../../utils/NotificationSystem';
 import './fileItem.css';
 
@@ -50,6 +51,7 @@ const FileItem = ({
     const { currentPath } = useHistory();
     const { clipboard } = useContextMenu();
     const { settings } = useSettings();
+    const { startOperation, finishOperation } = useOperations();
     const [isDragOver, setIsDragOver] = useState(false);
 
     const isDirectory = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
@@ -65,8 +67,12 @@ const FileItem = ({
         : middleEllipsis(displayName, 26, { isDirectory });
     const fileType = isDirectory ? 'Folder' : getFileType(item.name);
     const rawSize = item.size_in_bytes ?? item.size ?? 0;
+    const isSftpItem = typeof item.path === 'string' && item.path.startsWith('sftp:');
+    const totalChildCount = (item.sub_file_count || 0) + (item.sub_dir_count || 0);
     const size = isDirectory
-        ? `${item.sub_file_count || 0} items`
+        ? ((item.sub_file_count == null && item.sub_dir_count == null) || (isSftpItem && totalChildCount === 0)
+            ? '—'
+            : `${totalChildCount} items`)
         : formatFileSize(rawSize);
 
     // Check if this item is cut (in clipboard with cut operation)
@@ -135,10 +141,23 @@ const FileItem = ({
                     }
 
                     const dest = joinPath(item.path, source.name);
-                    await invoke('copy_file_or_dir', {
-                        sourcePath: source.path,
-                        destinationPath: dest
+                    const opId = startOperation({
+                        kind: 'copy',
+                        title: source.name,
+                        subtitle: `→ ${item.name}`,
+                        itemsTotal: 1,
                     });
+                    try {
+                        await invoke('copy_file_or_dir', {
+                            sourcePath: source.path,
+                            destinationPath: dest,
+                            ...(opId ? { operationId: opId } : {}),
+                        });
+                        finishOperation(opId, 'done');
+                    } catch (dropErr) {
+                        finishOperation(opId, 'error', dropErr?.message || dropErr);
+                        throw dropErr;
+                    }
                     showSuccess(`Copied into ${item.name}`);
                     refreshTarget();
                     return;
@@ -156,13 +175,22 @@ const FileItem = ({
                 const f = e.dataTransfer.files[i];
                 if (f.path && !isSameOrChildPath(f.path, item.path)) {
                     const dest = joinPath(item.path, f.name);
+                    const opId = startOperation({
+                        kind: 'copy',
+                        title: f.name,
+                        subtitle: `→ ${item.name}`,
+                        itemsTotal: 1,
+                    });
                     try {
                         await invoke('copy_file_or_dir', {
                             sourcePath: f.path,
-                            destinationPath: dest
+                            destinationPath: dest,
+                            ...(opId ? { operationId: opId } : {}),
                         });
+                        finishOperation(opId, 'done');
                         count++;
                     } catch (err) {
+                        finishOperation(opId, 'error', err?.message || err);
                         console.error('File drop copy failed:', err);
                         showError(`Failed to copy ${f.name}: ${err?.message || err}`);
                     }

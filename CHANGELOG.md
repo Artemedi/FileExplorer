@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.2.24] - 2026-12-14
+
+### Added & Improved
+- **Background Operations Indicator:**
+  - Added `OperationsProvider` and expandable `OperationsIndicator` pill in the top toolbar (`MainLayout.jsx`) with a scrollable popover supporting 10+ concurrent file, SFTP, archive, and SSH command operations.
+  - Added throttled `operation-progress` Tauri events for local `copy_file_or_dir` and SFTP `download_sftp_item` / `upload_sftp_item` with 256 KiB streaming buffers.
+
+### Fixed
+- **SSH Non-PTY Terminal Timeout & Stderr Deadlock:**
+  - Enabled TCP keepalive (`pty_transport = true`) and concurrent non-blocking `stdout`/`stderr` draining in `ssh_execute_command` and `ssh_sudo_exec`, preventing 30s `Timed out waiting on socket` errors on long-running commands.
+- **SFTP Directory Operations & DualPane Routing:**
+  - Implemented iterative recursive SFTP directory deletion in `delete_directory_sftp_impl` (handling non-empty directories safely without following symlinks).
+  - Resolved symlink targets in `load_dir_impl`, prioritized server `stat.perm` and added `sftp.stat` fallback in `download_sftp_item_impl`, and displayed `—` instead of `0 items` for SFTP folders in `FileItem.jsx`.
+  - Fixed `DualPane.jsx` to route SFTP `Delete`, `Move to Opposite`, and drag-and-drop through `SftpProvider` instead of local OS commands.
+
 ## [0.2.23] - 2026-12-11
 
 ### Fixed & Improved

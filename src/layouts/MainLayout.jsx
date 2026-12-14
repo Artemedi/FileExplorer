@@ -6,6 +6,8 @@ import { useContextMenu } from '../providers/ContextMenuProvider';
 import { useHistory } from '../providers/HistoryProvider';
 import { useSettings } from '../providers/SettingsProvider';
 import { useSftp } from '../providers/SftpProvider';
+import { useOperations } from '../providers/OperationsProvider';
+import OperationsIndicator from '../components/common/OperationsIndicator';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { showError, showConfirm, showSuccess } from '../utils/NotificationSystem';
@@ -77,6 +79,11 @@ const MainLayout = () => {
     } = useContextMenu();
     const { currentPath, navigateTo, goBack, goForward, canGoBack, canGoForward } = useHistory();
     const { settings, updateSetting } = useSettings();
+    const { startOperation, finishOperation } = useOperations();
+    const startOperationRef = useRef(startOperation);
+    startOperationRef.current = startOperation;
+    const finishOperationRef = useRef(finishOperation);
+    finishOperationRef.current = finishOperation;
     const { t } = useTranslation();
 
     // UI State - Initialize from settings
@@ -587,10 +594,22 @@ const MainLayout = () => {
             const dest = targetDir.endsWith(separator)
                 ? `${targetDir}${name}`
                 : `${targetDir}${separator}${name}`;
+            const opId = startOperationRef.current({
+                kind: 'copy',
+                title: name || p,
+                subtitle: `→ ${targetDir}`,
+                itemsTotal: 1,
+            });
             try {
-                await invoke('copy_file_or_dir', { sourcePath: p, destinationPath: dest });
+                await invoke('copy_file_or_dir', {
+                    sourcePath: p,
+                    destinationPath: dest,
+                    ...(opId ? { operationId: opId } : {}),
+                });
+                finishOperationRef.current(opId, 'done');
                 count++;
             } catch (e) {
+                finishOperationRef.current(opId, 'error', e?.message || e);
                 console.error('Failed to copy dropped file:', e);
             }
         }
@@ -1331,6 +1350,7 @@ const MainLayout = () => {
                         <div className="toolbar-center">
                         </div>
                         <div className="toolbar-right">
+                            <OperationsIndicator />
                             <button
                                 className="icon-button"
                                 onClick={() => setIsGlobalSearchOpen(true)}

@@ -1,3 +1,6 @@
+use crate::commands::sftp_file_system_operation_commands::{
+    copy_stream_with_progress, emit_operation_progress, OperationProgressPayload,
+};
 use crate::error_handling::{Error, ErrorCode};
 use crate::models::{
     format_system_time, get_access_permission_number, get_access_permission_string, Entries,
@@ -10,6 +13,7 @@ use std::io::Read;
 #[cfg(test)]
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, Instant};
 use zip::write::FileOptions;
 use zip::ZipWriter;
 
@@ -834,11 +838,284 @@ fn generate_unique_path(original_path: &str, is_dir: bool) -> Result<String, Err
 ///     Err(err) => println!("Error copying file: {}", err),
 /// }
 /// ```
+const LOCAL_PROGRESS_EMIT_INTERVAL: Duration = Duration::from_millis(120);
+
+fn measure_copy_source(source_path: &Path) -> (u64, u64) {
+    if source_path.is_file() {
+        let len = fs::metadata(source_path).map(|m| m.len()).unwrap_or(0);
+        return (len, 1);
+    }
+    let mut total_bytes = 0u64;
+    let mut total_items = 0u64;
+    let mut visited = HashSet::new();
+    let mut stack = vec![source_path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(canon) = fs::canonicalize(&dir) else {
+            continue;
+        };
+        if !visited.insert(canon) {
+            continue;
+        }
+        let Ok(entries) = read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                total_items = total_items.saturating_add(1);
+                if let Ok(md) = entry.metadata() {
+                    total_bytes = total_bytes.saturating_add(md.len());
+                }
+            } else if ft.is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+    (total_bytes, total_items.max(1))
+}
+
+struct CopyProgressTracker<'a> {
+    app: &'a tauri::AppHandle,
+    operation_id: &'a str,
+    bytes_done: u64,
+    bytes_total: u64,
+    items_done: u64,
+    items_total: u64,
+    last_emit: Instant,
+}
+
+impl<'a> CopyProgressTracker<'a> {
+    fn new(
+        app: &'a tauri::AppHandle,
+        operation_id: &'a str,
+        bytes_total: u64,
+        items_total: u64,
+    ) -> Self {
+        Self {
+            app,
+            operation_id,
+            bytes_done: 0,
+            bytes_total,
+            items_done: 0,
+            items_total,
+            last_emit: Instant::now() - LOCAL_PROGRESS_EMIT_INTERVAL,
+        }
+    }
+
+    fn emit(&mut self, current_item: Option<String>, force: bool) {
+        if !force && self.last_emit.elapsed() < LOCAL_PROGRESS_EMIT_INTERVAL {
+            return;
+        }
+        self.last_emit = Instant::now();
+        emit_operation_progress(
+            self.app,
+            OperationProgressPayload {
+                operation_id: self.operation_id.to_string(),
+                bytes_done: self.bytes_done,
+                bytes_total: Some(self.bytes_total.max(self.bytes_done)),
+                items_done: self.items_done,
+                items_total: Some(self.items_total),
+                current_item,
+            },
+        );
+    }
+}
+
+fn copy_single_file_buffered(
+    src_path: &Path,
+    dst_path: &Path,
+    mut tracker: Option<&mut CopyProgressTracker<'_>>,
+) -> Result<u64, Error> {
+    let mut src = fs::File::open(src_path).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to open source file '{}': {err}", src_path.display()),
+        )
+    })?;
+    let mut dst = fs::File::create(dst_path).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!(
+                "Failed to create destination file '{}': {err}",
+                dst_path.display()
+            ),
+        )
+    })?;
+    let item_name = src_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(str::to_string);
+    let copied = copy_stream_with_progress(&mut src, &mut dst, |chunk| {
+        if let Some(ref mut tr) = tracker {
+            tr.bytes_done = tr.bytes_done.saturating_add(chunk);
+            tr.emit(item_name.clone(), false);
+        }
+    })
+    .map_err(|msg| Error::new(ErrorCode::InternalError, msg))?;
+
+    if let Some(ref mut tr) = tracker {
+        tr.items_done = tr.items_done.saturating_add(1);
+        tr.emit(item_name, false);
+    }
+    Ok(copied)
+}
+
 #[tauri::command]
-pub async fn copy_file_or_dir(source_path: &str, destination_path: &str) -> Result<u64, String> {
+pub async fn copy_file_or_dir(
+    app: tauri::AppHandle,
+    source_path: &str,
+    destination_path: &str,
+    operation_id: Option<String>,
+) -> Result<u64, String> {
     let src_owned = PathBuf::from(source_path);
     let dst_owned = PathBuf::from(destination_path);
-    run_blocking(move || copy_file_or_dir_sync(&src_owned, &dst_owned)).await
+    run_blocking(move || match operation_id.as_deref() {
+        Some(op_id) if !op_id.trim().is_empty() => {
+            copy_file_or_dir_with_progress(&src_owned, &dst_owned, &app, op_id)
+        }
+        _ => copy_file_or_dir_sync(&src_owned, &dst_owned),
+    })
+    .await
+}
+
+fn copy_file_or_dir_with_progress(
+    source_path: &Path,
+    destination_path: &Path,
+    app: &tauri::AppHandle,
+    operation_id: &str,
+) -> Result<u64, String> {
+    if !source_path.exists() {
+        log_error!("Source path does not exist: {}", source_path.display());
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            format!("Source path does not exist: {}", source_path.display()),
+        )
+        .to_json());
+    }
+
+    let is_dir = source_path.is_dir();
+    let final_destination_path =
+        generate_unique_path_buf(destination_path, is_dir).map_err(|err| {
+            log_error!("{}", err.custom_message);
+            err.to_json()
+        })?;
+
+    if is_dir {
+        if let Ok(canon_src) = fs::canonicalize(source_path) {
+            let dest_parent = final_destination_path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+                .canonicalize()
+                .ok();
+            if let Some(canon_dest_parent) = dest_parent {
+                if canon_dest_parent == canon_src || canon_dest_parent.starts_with(&canon_src) {
+                    return Err(Error::new(
+                        ErrorCode::InvalidInput,
+                        "Cannot copy a directory into itself or a subdirectory of itself"
+                            .to_string(),
+                    )
+                    .to_json());
+                }
+            }
+        }
+    }
+
+    let (bytes_total, items_total) = measure_copy_source(source_path);
+    let mut tracker = CopyProgressTracker::new(app, operation_id, bytes_total, items_total);
+    tracker.emit(
+        source_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_string),
+        true,
+    );
+
+    let total = if is_dir {
+        let mut visited = HashSet::new();
+        copy_dir_recursive_with_progress(
+            source_path,
+            &final_destination_path,
+            &mut visited,
+            &mut tracker,
+        )
+        .map_err(|err| {
+            log_error!("{}", err.custom_message);
+            err.to_json()
+        })?
+    } else {
+        copy_single_file_buffered(source_path, &final_destination_path, Some(&mut tracker))
+            .map_err(|err| err.to_json())?
+    };
+
+    tracker.emit(None, true);
+    Ok(total)
+}
+
+fn copy_dir_recursive_with_progress(
+    source_dir: &Path,
+    dest_dir: &Path,
+    visited: &mut HashSet<PathBuf>,
+    tracker: &mut CopyProgressTracker<'_>,
+) -> Result<u64, Error> {
+    let canon_src = fs::canonicalize(source_dir).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!(
+                "Failed to resolve source directory '{}': {err}",
+                source_dir.display()
+            ),
+        )
+    })?;
+    if !visited.insert(canon_src) {
+        return Ok(0);
+    }
+    fs::create_dir_all(dest_dir).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to create destination directory: {err}"),
+        )
+    })?;
+
+    let mut total_size = 0;
+    let entries = read_dir(source_dir).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to read source directory: {err}"),
+        )
+    })?;
+
+    for entry in entries {
+        let entry = entry.map_err(|err| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("Failed to read directory entry: {err}"),
+            )
+        })?;
+        let file_type = entry.file_type().map_err(|err| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("Failed to inspect directory entry type: {err}"),
+            )
+        })?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let entry_path = entry.path();
+        let dest_path = dest_dir.join(entry.file_name());
+        if file_type.is_file() {
+            total_size += copy_single_file_buffered(&entry_path, &dest_path, Some(tracker))?;
+        } else if file_type.is_dir() {
+            total_size +=
+                copy_dir_recursive_with_progress(&entry_path, &dest_path, visited, tracker)?;
+        }
+    }
+    Ok(total_size)
 }
 
 fn copy_file_or_dir_sync(source_path: &Path, destination_path: &Path) -> Result<u64, String> {
@@ -2422,8 +2699,7 @@ mod tests_file_system_operation_commands {
         // Copy the file
         let new_name = "copied_file.txt";
         let new_path = temp_dir.path().join(new_name);
-        let result =
-            copy_file_or_dir(test_path.to_str().unwrap(), new_path.to_str().unwrap()).await;
+        let result = copy_file_or_dir_sync(&test_path, &new_path);
 
         // Verify that the operation was successful
         assert!(result.is_ok(), "Failed to copy file: {result:?}");
@@ -2488,11 +2764,7 @@ mod tests_file_system_operation_commands {
         // Copy the directory
         let copied_dir_name = "copied_directory";
         let copied_dir_path = temp_dir.path().join(copied_dir_name);
-        let result = copy_file_or_dir(
-            test_path.to_str().unwrap(),
-            copied_dir_path.to_str().unwrap(),
-        )
-        .await;
+        let result = copy_file_or_dir_sync(&test_path, &copied_dir_path);
 
         // Verify that the operation was successful
         assert!(result.is_ok(), "Failed to copy directory: {result:?}");
@@ -2552,8 +2824,7 @@ mod tests_file_system_operation_commands {
         let new_name = "copy_file_test.txt";
         let new_path = temp_dir.path().join(new_name);
 
-        let result =
-            copy_file_or_dir(test_path.to_str().unwrap(), new_path.to_str().unwrap()).await;
+        let result = copy_file_or_dir_sync(&test_path, &new_path);
 
         // Verify that the operation was successful
         assert!(
@@ -3148,12 +3419,12 @@ mod tests_file_system_operation_commands {
         let dest_ab = target_parent.join("a.b");
 
         // First copy creates `target/a.b`
-        let res1 = copy_file_or_dir(src_dir.to_str().unwrap(), dest_ab.to_str().unwrap()).await;
+        let res1 = copy_file_or_dir_sync(&src_dir, &dest_ab);
         assert!(res1.is_ok(), "First copy of a.b should succeed: {res1:?}");
         assert!(dest_ab.is_dir());
 
         // Second copy to `target/a.b` must create `target/a.b (1)`, NOT `target/a (1).b`
-        let res2 = copy_file_or_dir(src_dir.to_str().unwrap(), dest_ab.to_str().unwrap()).await;
+        let res2 = copy_file_or_dir_sync(&src_dir, &dest_ab);
         assert!(res2.is_ok(), "Second copy of a.b should succeed: {res2:?}");
         assert!(
             target_parent.join("a.b (1)").is_dir(),
@@ -3184,8 +3455,7 @@ mod tests_file_system_operation_commands {
             std::os::unix::fs::symlink(&cycle_src, cycle_src.join("loop_back")).unwrap();
 
             let cycle_dst = temp_dir.path().join("cycle_dst");
-            let cycle_res =
-                copy_file_or_dir(cycle_src.to_str().unwrap(), cycle_dst.to_str().unwrap()).await;
+            let cycle_res = copy_file_or_dir_sync(&cycle_src, &cycle_dst);
             assert!(
                 cycle_res.is_ok(),
                 "Copying directory with symlink loop must finish without infinite recursion: {cycle_res:?}"
@@ -3371,5 +3641,18 @@ mod tests_file_system_operation_commands {
                 "Existing FILE.txt must not be overwritten"
             );
         }
+    }
+
+    #[test]
+    fn test_copy_single_file_buffered_preserves_contents() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let src = temp_dir.path().join("src.bin");
+        let dst = temp_dir.path().join("dst.bin");
+        let payload = vec![42u8; 300_000];
+        fs::write(&src, &payload).unwrap();
+
+        let copied = copy_single_file_buffered(&src, &dst, None).unwrap();
+        assert_eq!(copied, payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), payload);
     }
 }

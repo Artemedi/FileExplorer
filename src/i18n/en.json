@@ -94,5 +94,20 @@
     "showExtensions": "Show file extensions",
     "autoRefresh": "Auto-refresh directory on changes",
     "resetDefaults": "Reset to Defaults"
+  },
+  "operations": {
+    "title": "Background operations",
+    "activeCount": "{count} active",
+    "clearCompleted": "Clear completed",
+    "empty": "No active operations",
+    "statusDone": "Done",
+    "statusError": "Error",
+    "kindCopy": "Copy",
+    "kindMove": "Move",
+    "kindDelete": "Delete",
+    "kindDownload": "Download",
+    "kindUpload": "Upload",
+    "kindArchive": "Archive",
+    "kindCommand": "Command"
   }
 }

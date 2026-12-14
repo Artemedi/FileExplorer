@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { showConfirm, showError, showPasswordPrompt, showSuccess } from '../utils/NotificationSystem';
 import { parseSudoFindOutput } from '../utils/sftpSudoParser';
 import { clientLogger } from '../utils/clientLogger';
+import { useOperations } from './OperationsProvider';
 
 const SFTP_CONNECTIONS_STORAGE_KEY = 'fileExplorerSftpConnections';
 const HOST_KEY_UNTRUSTED_PREFIX = 'HOST_KEY_UNTRUSTED:';
@@ -178,6 +179,7 @@ export default function SftpProvider({ children }) {
     const [sftpConnections, setSftpConnections] = useState([]);
     const [currentSftpConnection, setCurrentSftpConnection] = useState(null);
     const [currentSftpPath, setCurrentSftpPath] = useState(null);
+    const { startOperation, finishOperation } = useOperations();
     const connectionCache = useRef(new Map());
     const sudoPasswordCacheRef = useRef(new Map());
     const pendingMigrationRef = useRef(Promise.resolve());
@@ -657,17 +659,40 @@ export default function SftpProvider({ children }) {
         }
     }, [executeWithSudoPassword, invokeSftp]);
 
-    const executeSshCommand = useCallback(async (connection, command, workingDir = null) => {
-        const raw = await invokeSftp('ssh_execute_command', connection, {
-            command,
-            workingDir,
-            authType: connection.authType || null,
-            privateKeyPath: connection.privateKeyPath || null,
-            certificatePath: connection.certificatePath || null,
-            compressionMode: connection.compressionMode || null
-        });
-        return typeof raw === 'string' ? JSON.parse(raw) : raw;
-    }, [invokeSftp]);
+    const executeSshCommand = useCallback(async (connection, command, workingDir = null, options = {}) => {
+        const shouldTrack = options?.trackOperation !== false && command !== 'printf %s "$HOME"';
+        const opId = shouldTrack
+            ? startOperation({
+                kind: 'command',
+                title: command.trim().slice(0, 60) || 'SSH command',
+                subtitle: `${connection.username || ''}@${connection.host}`,
+            })
+            : '';
+        try {
+            const raw = await invokeSftp('ssh_execute_command', connection, {
+                command,
+                workingDir,
+                authType: connection.authType || null,
+                privateKeyPath: connection.privateKeyPath || null,
+                certificatePath: connection.certificatePath || null,
+                compressionMode: connection.compressionMode || null
+            });
+            const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+            if (opId) {
+                if (parsed && typeof parsed.exit_code === 'number' && parsed.exit_code !== 0) {
+                    finishOperation(opId, 'error', `Exit code ${parsed.exit_code}`);
+                } else {
+                    finishOperation(opId, 'done');
+                }
+            }
+            return parsed;
+        } catch (error) {
+            if (opId) {
+                finishOperation(opId, 'error', getErrorMessage(error));
+            }
+            throw error;
+        }
+    }, [invokeSftp, startOperation, finishOperation]);
 
     const startSshPty = useCallback(async (connection, workingDir = '.') => {
         return await invokeSftp('ssh_start_pty', connection, {
@@ -732,25 +757,36 @@ export default function SftpProvider({ children }) {
         const parsed = parseSftpPath(sftpPath);
         if (!parsed || !parsed.connection) return false;
 
+        const itemName = parsed.remotePath.split('/').filter(Boolean).pop() || parsed.remotePath;
+        const opId = startOperation({
+            kind: 'delete',
+            title: itemName,
+            subtitle: `${parsed.connection.host}:${parsed.remotePath}`,
+        });
+
         try {
             if (isDirectory === true) {
                 await invokeSftp('delete_directory_sftp', parsed.connection, { directoryPath: parsed.remotePath });
+                finishOperation(opId, 'done');
                 showSuccess('Directory deleted successfully');
                 return true;
             }
             if (isDirectory === false) {
                 await invokeSftp('delete_file_sftp', parsed.connection, { filePath: parsed.remotePath });
+                finishOperation(opId, 'done');
                 showSuccess('File deleted successfully');
                 return true;
             }
 
             try {
                 await invokeSftp('delete_file_sftp', parsed.connection, { filePath: parsed.remotePath });
+                finishOperation(opId, 'done');
                 showSuccess('File deleted successfully');
                 return true;
             } catch (fileError) {
                 if (isSftpNonFallbackError(fileError)) throw fileError;
                 await invokeSftp('delete_directory_sftp', parsed.connection, { directoryPath: parsed.remotePath });
+                finishOperation(opId, 'done');
                 showSuccess('Directory deleted successfully');
                 return true;
             }
@@ -763,16 +799,18 @@ export default function SftpProvider({ children }) {
                 const op = isDirectory === false ? 'delete_file' : 'delete_dir';
                 const elevated = await runSshSudoOperation(parsed.connection, op, parsed.remotePath);
                 if (elevated) {
+                    finishOperation(opId, 'done');
                     showSuccess('Item deleted with sudo');
                     return true;
                 }
             }
             const errMsg = getErrorMessage(error);
+            finishOperation(opId, 'error', errMsg);
             console.error('Failed to delete SFTP item:', errMsg);
             showError(`Failed to delete item: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp, runSshSudoOperation]);
+    }, [parseSftpPath, invokeSftp, runSshSudoOperation, startOperation, finishOperation]);
 
     const renameSftpItem = useCallback(async (sftpPath, newName, isDirectory) => {
         const parsed = parseSftpPath(sftpPath);
@@ -839,6 +877,13 @@ export default function SftpProvider({ children }) {
             return false;
         }
 
+        const itemName = sourceParsed.remotePath.split('/').filter(Boolean).pop() || sourceParsed.remotePath;
+        const opId = startOperation({
+            kind: 'copy',
+            title: itemName,
+            subtitle: `${sourceParsed.remotePath} → ${targetParsed.remotePath}`,
+        });
+
         try {
             const args = {
                 sourcePath: sourceParsed.remotePath,
@@ -858,6 +903,7 @@ export default function SftpProvider({ children }) {
                 }
             }
 
+            finishOperation(opId, 'done');
             showSuccess('Item copied successfully');
             return true;
         } catch (error) {
@@ -878,16 +924,18 @@ export default function SftpProvider({ children }) {
                     );
                 }
                 if (elevated) {
+                    finishOperation(opId, 'done');
                     showSuccess('Item copied with sudo');
                     return true;
                 }
             }
             const errMsg = getErrorMessage(error);
+            finishOperation(opId, 'error', errMsg);
             console.error('Failed to copy SFTP item:', errMsg);
             showError(`Failed to copy item: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, runSshSudoOperation]);
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, runSshSudoOperation, startOperation, finishOperation]);
 
     const getSftpPermissions = useCallback(async (sftpPath) => {
         const parsed = parseSftpPath(sftpPath);
@@ -971,13 +1019,21 @@ export default function SftpProvider({ children }) {
         if (!sourceParsed || !sourceParsed.connection || !localPath) {
             return false;
         }
+        const itemName = sourceParsed.remotePath.split('/').filter(Boolean).pop() || sourceParsed.remotePath;
+        const opId = startOperation({
+            kind: 'download',
+            title: itemName,
+            subtitle: `${sourceParsed.connection.host} → ${localPath}`,
+        });
         try {
             const payload = {
                 remotePath: sourceParsed.remotePath,
                 localPath,
-                ...(typeof isDirectory === 'boolean' ? { isDirectory } : {})
+                ...(typeof isDirectory === 'boolean' ? { isDirectory } : {}),
+                ...(opId ? { operationId: opId } : {})
             };
             await invokeSftp('download_sftp_item', sourceParsed.connection, payload);
+            finishOperation(opId, 'done');
             clientLogger.info('sftp.download', `Downloaded ${sourceParsed.remotePath} -> ${localPath}`);
             showSuccess('Item copied from SFTP successfully');
             return true;
@@ -995,13 +1051,16 @@ export default function SftpProvider({ children }) {
                             })
                     );
                     if (!outcome.cancelled) {
+                        finishOperation(opId, 'done');
                         clientLogger.info('sftp.download', `Downloaded with sudo ${sourceParsed.remotePath} -> ${localPath}`);
                         showSuccess('Item copied from SFTP with sudo');
                         return true;
                     }
+                    finishOperation(opId, 'error', 'Cancelled');
                     return false;
                 } catch (sudoErr) {
                     const sudoMsg = getErrorMessage(sudoErr);
+                    finishOperation(opId, 'error', sudoMsg);
                     console.error('Failed to download SFTP item with sudo:', sudoMsg);
                     clientLogger.error('sftp.download', `sudo download failed for ${sourceParsed.remotePath}: ${sudoMsg}`);
                     showError(`Failed to copy item from SFTP with sudo: ${sudoMsg}`);
@@ -1009,34 +1068,44 @@ export default function SftpProvider({ children }) {
                 }
             }
             const errMsg = getErrorMessage(error);
+            finishOperation(opId, 'error', errMsg);
             console.error('Failed to download SFTP item:', errMsg);
             clientLogger.error('sftp.download', `download failed for ${sourceParsed.remotePath}: ${errMsg}`);
             showError(`Failed to copy item from SFTP: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword]);
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword, startOperation, finishOperation]);
 
     const uploadSftpItem = useCallback(async (localPath, sftpPath, isDirectory) => {
         const targetParsed = parseSftpPath(sftpPath);
         if (!targetParsed || !targetParsed.connection || !localPath) {
             return false;
         }
+        const itemName = localPath.split(/[\\/]/).filter(Boolean).pop() || localPath;
+        const opId = startOperation({
+            kind: 'upload',
+            title: itemName,
+            subtitle: `${localPath} → ${targetParsed.connection.host}`,
+        });
         try {
             const payload = {
                 localPath,
                 remotePath: targetParsed.remotePath,
-                ...(typeof isDirectory === 'boolean' ? { isDirectory } : {})
+                ...(typeof isDirectory === 'boolean' ? { isDirectory } : {}),
+                ...(opId ? { operationId: opId } : {})
             };
             await invokeSftp('upload_sftp_item', targetParsed.connection, payload);
+            finishOperation(opId, 'done');
             showSuccess('Item uploaded to SFTP successfully');
             return true;
         } catch (error) {
             const errMsg = getErrorMessage(error);
+            finishOperation(opId, 'error', errMsg);
             console.error('Failed to upload item to SFTP:', errMsg);
             showError(`Failed to copy item to SFTP: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp]);
+    }, [parseSftpPath, invokeSftp, startOperation, finishOperation]);
 
     const moveSftpItem = useCallback(async (sftpPath, targetPath, isDirectory) => {
         const sourceParsed = parseSftpPath(sftpPath);
@@ -1050,6 +1119,13 @@ export default function SftpProvider({ children }) {
             showError('Moving between different SFTP connections is not yet supported');
             return false;
         }
+
+        const itemName = sourceParsed.remotePath.split('/').filter(Boolean).pop() || sourceParsed.remotePath;
+        const opId = startOperation({
+            kind: 'move',
+            title: itemName,
+            subtitle: `${sourceParsed.remotePath} → ${targetParsed.remotePath}`,
+        });
 
         try {
             const args = {
@@ -1070,15 +1146,17 @@ export default function SftpProvider({ children }) {
                 }
             }
 
+            finishOperation(opId, 'done');
             showSuccess('Item moved successfully');
             return true;
         } catch (error) {
             const errMsg = getErrorMessage(error);
+            finishOperation(opId, 'error', errMsg);
             console.error('Failed to move SFTP item:', errMsg);
             showError(`Failed to move item: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp]);
+    }, [parseSftpPath, invokeSftp, startOperation, finishOperation]);
 
     const openSftpFile = useCallback(async (sftpPath) => {
         const parsed = parseSftpPath(sftpPath);

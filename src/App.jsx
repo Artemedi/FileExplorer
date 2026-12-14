@@ -4,6 +4,7 @@ import SettingsProvider from './providers/SettingsProvider';
 import ThemeProvider from './providers/ThemeProvider';
 import AppStateProvider from './providers/AppStateProvider';
 import HistoryProvider from './providers/HistoryProvider';
+import OperationsProvider from './providers/OperationsProvider';
 import SftpProvider from './providers/SftpProvider';
 import FileSystemProvider from './providers/FileSystemProvider';
 import ContextMenuProvider from './providers/ContextMenuProvider';
@@ -82,13 +83,15 @@ class App extends React.Component {
                         <ThemeProvider>
                             <AppStateProvider>
                                 <HistoryProvider>
-                                    <SftpProvider>
-                                        <FileSystemProvider>
-                                            <ContextMenuProvider>
-                                                <MainLayout />
-                                            </ContextMenuProvider>
-                                        </FileSystemProvider>
-                                    </SftpProvider>
+                                    <OperationsProvider>
+                                        <SftpProvider>
+                                            <FileSystemProvider>
+                                                <ContextMenuProvider>
+                                                    <MainLayout />
+                                                </ContextMenuProvider>
+                                            </FileSystemProvider>
+                                        </SftpProvider>
+                                    </OperationsProvider>
                                 </HistoryProvider>
                             </AppStateProvider>
                         </ThemeProvider>

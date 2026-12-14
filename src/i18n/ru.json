@@ -94,5 +94,20 @@
     "showExtensions": "Показывать расширения файлов",
     "autoRefresh": "Автообновление содержимого папки",
     "resetDefaults": "Сбросить по умолчанию"
+  },
+  "operations": {
+    "title": "Фоновые операции",
+    "activeCount": "Активно: {count}",
+    "clearCompleted": "Очистить завершённые",
+    "empty": "Нет активных операций",
+    "statusDone": "Готово",
+    "statusError": "Ошибка",
+    "kindCopy": "Копирование",
+    "kindMove": "Перемещение",
+    "kindDelete": "Удаление",
+    "kindDownload": "Скачивание",
+    "kindUpload": "Загрузка",
+    "kindArchive": "Архивация",
+    "kindCommand": "Команда"
   }
 }
