@@ -12,6 +12,7 @@ use std::time::Duration;
 use tauri::{Emitter, WebviewWindow};
 
 const MAX_SSH_COMMAND_OUTPUT_BYTES: usize = 1024 * 1024; // 1 MiB cap per stream
+const SHELL_INTEGRATION_INIT_CMD: &str = " __explr_osc7(){ printf '\\033]7;file://%s%s\\007\\033]133;A\\007' \"${HOSTNAME:-}\" \"$PWD\"; }; __explr_osc133_c(){ printf '\\033]133;C\\007'; }; if [ -n \"${ZSH_VERSION:-}\" ]; then autoload -Uz add-zsh-hook 2>/dev/null && add-zsh-hook precmd __explr_osc7 2>/dev/null && add-zsh-hook preexec __explr_osc133_c 2>/dev/null || eval 'precmd_functions+=(__explr_osc7); preexec_functions+=(__explr_osc133_c)'; else case \":${PROMPT_COMMAND:-}:\" in *\":__explr_osc7:\"*|*\";__explr_osc7;\"*|*\"__explr_osc7\"*) ;; *) PROMPT_COMMAND=\"__explr_osc7${PROMPT_COMMAND:+;$PROMPT_COMMAND}\";; esac; case \"${BASH_VERSION:-}\" in [5-9].*|4.[4-9]*|4.[1-9][0-9]*) PS0=\"${PS0:-}\"'\\e]133;C\\a';; esac; fi; clear\n";
 static SSH_PTY_COUNTER: AtomicU64 = AtomicU64::new(1);
 static ZSTD_PROBE_CACHE: OnceLock<RwLock<HashMap<String, bool>>> = OnceLock::new();
 #[derive(Debug, Serialize)]
@@ -520,6 +521,7 @@ pub async fn ssh_start_pty(
     cols: Option<u32>,
     rows: Option<u32>,
     working_dir: Option<String>,
+    init_sync: Option<bool>,
     auth_type: Option<String>,
     private_key_path: Option<String>,
     certificate_path: Option<String>,
@@ -580,6 +582,13 @@ pub async fn ssh_start_pty(
             if let Err(e) =
                 channel.write_all(format!("cd -- {}\n", posix_shell_quote(dir)).as_bytes())
             {
+                let _ = ready_tx.send(Err(e.to_string()));
+                return;
+            }
+        }
+
+        if init_sync.unwrap_or(false) {
+            if let Err(e) = channel.write_all(SHELL_INTEGRATION_INIT_CMD.as_bytes()) {
                 let _ = ready_tx.send(Err(e.to_string()));
                 return;
             }
@@ -806,6 +815,73 @@ pub fn ssh_close_pty(
     owner_epoch: Option<u64>,
 ) -> Result<(), String> {
     pty_io::close_owned(session_id.trim(), window.label(), owner_epoch)
+}
+
+#[tauri::command]
+pub fn ssh_elevate_pty(
+    window: WebviewWindow,
+    session_id: String,
+    sudo_password: String,
+    target_dir: Option<String>,
+    owner_epoch: Option<u64>,
+) -> Result<(), String> {
+    if window.label() != "main" {
+        return Err("PTY elevation access denied".into());
+    }
+    let secret = ZeroizingString::new(sudo_password);
+    if secret.is_empty() {
+        return Err("sudo password cannot be empty".into());
+    }
+    let controls = pty_io::lookup(session_id.trim())?;
+    {
+        let mut control = controls.lock().unwrap_or_else(|e| e.into_inner());
+        if control.closed {
+            return Err("SSH PTY session is closed".to_string());
+        }
+        control.view.authorize(window.label(), owner_epoch)?;
+        control.enqueue(" stty -echo\n".to_string())?;
+    }
+
+    let clean_target = target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|d| !d.is_empty() && *d != ".")
+        .map(str::to_string);
+
+    thread::spawn(move || {
+        let enqueue_step = |cmd: String| -> bool {
+            let mut control = controls.lock().unwrap_or_else(|e| e.into_inner());
+            if control.closed {
+                return false;
+            }
+            control.enqueue(cmd).is_ok()
+        };
+
+        thread::sleep(Duration::from_millis(120));
+        if !enqueue_step(" sudo -S -p '' -v\n".to_string()) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(180));
+        if !enqueue_step(format!("{}\n", secret.as_str())) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(250));
+        if !enqueue_step(" stty echo; sudo -n -s\n".to_string()) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(400));
+        let post_cmd = match clean_target.as_deref() {
+            Some(dir) => format!(
+                " cd -- {}\n{}",
+                posix_shell_quote(dir),
+                SHELL_INTEGRATION_INIT_CMD
+            ),
+            None => SHELL_INTEGRATION_INIT_CMD.to_string(),
+        };
+        let _ = enqueue_step(post_cmd);
+    });
+
+    Ok(())
 }
 
 fn drain_valid_utf8(pending: &mut Vec<u8>, eof: bool) -> String {
@@ -1093,5 +1169,13 @@ mod tests {
         )
         .unwrap();
         assert!(eof);
+    }
+
+    #[test]
+    fn test_shell_integration_init_cmd_format() {
+        assert!(SHELL_INTEGRATION_INIT_CMD.contains("__explr_osc7"));
+        assert!(SHELL_INTEGRATION_INIT_CMD.contains("133;A"));
+        assert!(SHELL_INTEGRATION_INIT_CMD.contains("133;C"));
+        assert!(SHELL_INTEGRATION_INIT_CMD.ends_with('\n'));
     }
 }

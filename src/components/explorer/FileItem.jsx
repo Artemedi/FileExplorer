@@ -1,6 +1,7 @@
 import React, { useState } from 'react';
 import FileIcon from './FileIcon';
-import { formatFileSize, formatDate, getFileType } from '../../utils/formatters';
+import { formatFileSize, getFileType } from '../../utils/formatters';
+import { formatModifiedByMode } from '../../utils/fileGrouping';
 import { middleEllipsis } from '../../utils/middleEllipsis';
 import { joinPath, normalizePath, getDirectoryPath } from '../../utils/pathUtils';
 import { invoke } from '@tauri-apps/api/core';
@@ -45,7 +46,8 @@ const FileItem = ({
                       onRefresh,
                       onClick,
                       onDoubleClick,
-                      onContextMenu
+                      onContextMenu,
+                      modifiedDateMode = 'default'
                   }) => {
     const { loadDirectory } = useFileSystem();
     const { currentPath } = useHistory();
@@ -80,7 +82,7 @@ const FileItem = ({
                   clipboard.items.some(clipItem => clipItem.path === item.path);
 
     // Format modified date
-    const modified = formatDate(item.last_modified ?? item.modified);
+    const modified = formatModifiedByMode(item.last_modified ?? item.modified, modifiedDateMode);
 
 
     const refreshTarget = () => {

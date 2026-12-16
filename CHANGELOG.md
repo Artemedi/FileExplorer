@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.2.25] - 2026-12-16
+
+### Added & Improved
+- **Windows "Open with..." Context Menu:**
+  - Added `open_with_dialog` (`rundll32.exe shell32.dll,OpenAs_RunDLL`) and a Windows-only `Open with...` context menu action in `ContextMenuProvider.jsx` for single local files.
+- **Lightweight F3 Text Editor & Large-File Windowed Viewer:**
+  - Added `TextEditorModal.jsx` (`F3` shortcut in `MainLayout.jsx` and `DualPane.jsx`, plus `View / Edit (F3)` context menu item) with `Ctrl+S` save, `Ctrl+F` search, SFTP save support (`save_file_sftp`, `saveSftpFile` with sudo fallback), and BigText-style constant-memory 256 KiB windowing (`read_text_file_window`, `save_text_file`) for files larger than 2 MiB.
+- **Modified Column Date Display Modes & Grouping:**
+  - Added right-click column header menus on `Modified` (`Default`, `Year only`, `Month only`, `Time only`, `Year + Month`, `Year + Month + Time`, plus `Group by Modified`) and `Type` (`Group by Type`) with collapsible group sections in `FileList.jsx` / `FileItem.jsx` and `fileGrouping.js`.
+- **Directory Summary in Properties Panel:**
+  - When no item is selected, `DetailsPanel.jsx` now displays a Directory Summary (file/folder counts, total size, **By Type** breakdown, and **By Date** breakdown with automatic high-cardinality rollup `year-month-time`/`time` → `year-month` → `year` when unique buckets exceed 10).
+
+### Fixed
+- **Properties Panel Stale Selection:**
+  - Cleared `selectedItems` / `focusedItem` on directory change in `FileSystemProvider.jsx`, wired active-pane state from `DualPane.jsx` into `MainLayout.jsx`, and allowed opening Properties with 0 selected items.
+- **SSH Terminal Auto-Sync & Sudo Elevation:**
+  - Enabled automatic initial explorer-to-terminal directory sync on first SFTP connection (`init_sync` in `ssh_start_pty`) and automatic PTY sudo elevation (`ssh_elevate_pty`) when entering sudo-protected SFTP directories.
+
 ## [0.2.24] - 2026-12-14
 
 ### Added & Improved

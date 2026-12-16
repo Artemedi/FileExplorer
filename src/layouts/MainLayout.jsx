@@ -38,6 +38,7 @@ import ThisPCView from '../components/thisPc/ThisPCView';
 import NetworkView from '../components/network/NetworkView';
 import TemplateList from '../components/templates/TemplateList';
 import PreviewModal from '../components/preview/PreviewModal';
+import TextEditorModal from '../components/editor/TextEditorModal';
 
 // Hash Modals
 import HashFileModal from '../components/common/HashFileModal.jsx';
@@ -114,6 +115,29 @@ const MainLayout = () => {
     const [hashModalItem, setHashModalItem] = useState(null);
     const [hashDisplayData, setHashDisplayData] = useState({ hash: '', fileName: '' });
     const [columnsPerRow, setColumnsPerRow] = useState(4); // Track columns for preview navigation
+    const [editorItem, setEditorItem] = useState(null);
+    const [dualPaneActiveState, setDualPaneActiveState] = useState({
+        selectedItems: [],
+        focusedItem: null,
+        dirData: null,
+        path: '',
+    });
+    const [modifiedDateMode, setModifiedDateMode] = useState(() => {
+        return localStorage.getItem('explr_modified_date_mode') || 'default';
+    });
+    const [groupBy, setGroupBy] = useState(() => {
+        return localStorage.getItem('explr_group_by') || 'none';
+    });
+
+    const handleModifiedDateModeChange = useCallback((mode) => {
+        setModifiedDateMode(mode);
+        localStorage.setItem('explr_modified_date_mode', mode);
+    }, []);
+
+    const handleGroupByChange = useCallback((nextGroup) => {
+        setGroupBy(nextGroup);
+        localStorage.setItem('explr_group_by', nextGroup);
+    }, []);
 
     // Refs for keyboard shortcuts to always access fresh state without stale closures
     const selectedItemsRef = useRef(selectedItems);
@@ -558,7 +582,14 @@ const MainLayout = () => {
         };
 
         // Register event listeners
+    const handleOpenTextEditor = (e) => {
+        if (e.detail?.item) {
+            setEditorItem(e.detail.item);
+        }
+    };
+
     document.addEventListener('open-templates', handleOpenTemplates);
+    document.addEventListener('open-text-editor', handleOpenTextEditor);
     document.addEventListener('show-properties', handleShowProperties);
     document.addEventListener('open-this-pc', handleOpenThisPC);
     document.addEventListener('open-network', handleOpenNetwork);
@@ -631,6 +662,7 @@ const MainLayout = () => {
             isMounted = false;
             if (unlistenTauriDrop) unlistenTauriDrop();
             document.removeEventListener('open-templates', handleOpenTemplates);
+            document.removeEventListener('open-text-editor', handleOpenTextEditor);
             document.removeEventListener('show-properties', handleShowProperties);
             document.removeEventListener('open-this-pc', handleOpenThisPC);
             document.removeEventListener('open-network', handleOpenNetwork);
@@ -936,6 +968,19 @@ const MainLayout = () => {
                 return;
             }
 
+            // View / Edit in lightweight text editor: F3
+            if (e.key === 'F3') {
+                const target = selectedItemsRef.current.length === 1
+                    ? selectedItemsRef.current[0]
+                    : (selectedItemsRef.current.length === 0 && focusedItemRef.current ? focusedItemRef.current : null);
+                const isDir = target && Boolean(target.isDirectory || target.is_directory || 'sub_file_count' in target);
+                if (target && !isDir) {
+                    e.preventDefault();
+                    setEditorItem(target);
+                }
+                return;
+            }
+
             // Properties: Alt+Enter
             if (e.altKey && e.key === 'Enter') {
                 const target = selectedItemsRef.current.length > 0
@@ -1097,10 +1142,18 @@ const MainLayout = () => {
      * Active selected items (falls back to focusedItem if selectedItems is empty)
      */
     const activeSelectedItems = useMemo(() => {
+        if (isDualPane) {
+            if (dualPaneActiveState.selectedItems?.length > 0) return dualPaneActiveState.selectedItems;
+            if (dualPaneActiveState.focusedItem) return [dualPaneActiveState.focusedItem];
+            return [];
+        }
         if (selectedItems && selectedItems.length > 0) return selectedItems;
         if (focusedItem) return [focusedItem];
         return [];
-    }, [selectedItems, focusedItem]);
+    }, [isDualPane, dualPaneActiveState.selectedItems, dualPaneActiveState.focusedItem, selectedItems, focusedItem]);
+
+    const effectiveDirData = isDualPane ? dualPaneActiveState.dirData : currentDirData;
+    const effectiveDirPath = isDualPane ? dualPaneActiveState.path : currentPath;
 
     /**
      * File operation handlers - use the existing context menu functionality
@@ -1134,15 +1187,12 @@ const MainLayout = () => {
     }, [activeSelectedItems, deleteItems]);
 
     const handleProperties = useCallback(() => {
-        if (activeSelectedItems.length === 0) return;
-        // Toggle the details panel: close if open, open if closed
         if (isDetailsPanelOpen) {
             setIsDetailsPanelOpen(false);
         } else {
-            showProperties(activeSelectedItems[0]);
             setIsDetailsPanelOpen(true);
         }
-    }, [activeSelectedItems, showProperties, isDetailsPanelOpen]);
+    }, [isDetailsPanelOpen]);
 
     /**
      * Effect to clear search when changing directory
@@ -1232,7 +1282,6 @@ const MainLayout = () => {
                                 <button
                                     className="icon-button"
                                     onClick={handleProperties}
-                                    disabled={activeSelectedItems.length === 0}
                                     title={t('toolbar.properties')}
                                     aria-label="Show properties"
                                 >
@@ -1298,6 +1347,11 @@ const MainLayout = () => {
                                 isPreviewOpen={isPreviewOpen}
                                 searchQuery={searchValue}
                                 onColumnsChange={setColumnsPerRow}
+                                onActiveStateChange={setDualPaneActiveState}
+                                modifiedDateMode={modifiedDateMode}
+                                onModifiedDateModeChange={handleModifiedDateModeChange}
+                                groupBy={groupBy}
+                                onGroupByChange={handleGroupByChange}
                                 onClose={() => {
                                     setIsDualPane(false);
                                     localStorage.setItem('explr_dual_pane', 'false');
@@ -1313,6 +1367,10 @@ const MainLayout = () => {
                                     searchTerm={searchValue}
                                     disableArrowKeys={isPreviewOpen}
                                     onColumnsChange={setColumnsPerRow}
+                                    modifiedDateMode={modifiedDateMode}
+                                    onModifiedDateModeChange={handleModifiedDateModeChange}
+                                    groupBy={groupBy}
+                                    onGroupByChange={handleGroupByChange}
                                 />
                                 <StatusBar
                                     data={displayData}
@@ -1382,8 +1440,12 @@ const MainLayout = () => {
                             {/* Details panel (when selected) */}
                             {isDetailsPanelOpen && (
                                 <DetailsPanel
-                                    item={activeSelectedItems[0] || null}
+                                    item={activeSelectedItems.length === 1 ? activeSelectedItems[0] : null}
+                                    selectedItems={activeSelectedItems}
                                     isMultipleSelection={activeSelectedItems.length > 1}
+                                    directoryData={effectiveDirData}
+                                    directoryPath={effectiveDirPath}
+                                    modifiedDateMode={modifiedDateMode}
                                 />
                             )}
                         </div>
@@ -1502,6 +1564,17 @@ const MainLayout = () => {
                     isLoading={isPreviewLoading}
                 />
             )}
+
+            <TextEditorModal
+                isOpen={Boolean(editorItem)}
+                item={editorItem}
+                onClose={() => setEditorItem(null)}
+                onSaved={() => {
+                    if (currentPathRef.current) {
+                        loadDirectory(currentPathRef.current, { silent: true });
+                    }
+                }}
+            />
 
             <ConflictResolutionModal />
         </div>

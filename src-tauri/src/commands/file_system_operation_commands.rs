@@ -9,9 +9,7 @@ use crate::{log_error, models};
 use std::collections::HashSet;
 use std::fs;
 use std::fs::read_dir;
-use std::io::Read;
-#[cfg(test)]
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{Duration, Instant};
 use zip::write::FileOptions;
@@ -225,6 +223,180 @@ pub async fn open_in_default_app(path: &str) -> Result<(), String> {
         })
     })
     .await
+}
+
+const TEXT_EDITOR_EDITABLE_LIMIT: u64 = 2 * 1024 * 1024;
+const TEXT_EDITOR_DEFAULT_WINDOW: usize = 256 * 1024;
+
+#[derive(Debug, serde::Serialize)]
+pub struct TextFileWindow {
+    pub text: String,
+    pub total_bytes: u64,
+    pub offset: u64,
+    pub bytes_read: usize,
+    pub is_large_readonly: bool,
+    pub encoding: String,
+}
+
+#[tauri::command]
+pub async fn open_with_dialog(path: &str) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let path_owned = path.to_string();
+        run_blocking(move || {
+            let path_obj = Path::new(&path_owned);
+            if !path_obj.exists() || !path_obj.is_file() {
+                return Err(Error::new(
+                    ErrorCode::ResourceNotFound,
+                    format!("File does not exist: {path_owned}"),
+                )
+                .to_json());
+            }
+            let normalized = path_owned.replace('/', "\\");
+            std::process::Command::new("rundll32.exe")
+                .args(["shell32.dll,OpenAs_RunDLL", &normalized])
+                .spawn()
+                .map_err(|err| {
+                    Error::new(
+                        ErrorCode::InternalError,
+                        format!("Failed to launch Open With dialog: {err}"),
+                    )
+                    .to_json()
+                })?;
+            Ok(())
+        })
+        .await
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = path;
+        Err("Open with dialog is only supported on Windows".to_string())
+    }
+}
+
+fn read_text_file_window_sync(
+    path: &str,
+    offset: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<TextFileWindow, String> {
+    let path_obj = Path::new(path);
+    if !path_obj.exists() {
+        return Err(Error::new(
+            ErrorCode::ResourceNotFound,
+            format!("File does not exist: {path}"),
+        )
+        .to_json());
+    }
+    if !path_obj.is_file() {
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            format!("Path is not a file: {path}"),
+        )
+        .to_json());
+    }
+
+    let mut file = fs::File::open(path_obj).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to open file: {err}"),
+        )
+        .to_json()
+    })?;
+    let total_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let is_large_readonly = total_bytes > TEXT_EDITOR_EDITABLE_LIMIT;
+    let requested_offset = offset.unwrap_or(0);
+    let clamped_offset = requested_offset.min(total_bytes);
+
+    let to_read: usize = if !is_large_readonly && clamped_offset == 0 {
+        total_bytes as usize
+    } else {
+        max_bytes
+            .unwrap_or(TEXT_EDITOR_DEFAULT_WINDOW)
+            .clamp(4096, 1024 * 1024)
+    };
+
+    if clamped_offset > 0 {
+        file.seek(SeekFrom::Start(clamped_offset)).map_err(|err| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("Failed to seek file: {err}"),
+            )
+            .to_json()
+        })?;
+    }
+
+    let mut buf = Vec::with_capacity(to_read.min(1024 * 1024));
+    file.take(to_read as u64)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("Failed to read file window: {err}"),
+            )
+            .to_json()
+        })?;
+
+    let bytes_read = buf.len();
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(&buf, clamped_offset + (bytes_read as u64) >= total_bytes);
+    let enc = detector.guess(None, true);
+    let (decoded, _, _) = enc.decode(&buf);
+
+    Ok(TextFileWindow {
+        text: decoded.into_owned(),
+        total_bytes,
+        offset: clamped_offset,
+        bytes_read,
+        is_large_readonly,
+        encoding: enc.name().to_string(),
+    })
+}
+
+#[tauri::command]
+pub async fn read_text_file_window(
+    path: String,
+    offset: Option<u64>,
+    max_bytes: Option<usize>,
+) -> Result<TextFileWindow, String> {
+    run_blocking(move || read_text_file_window_sync(&path, offset, max_bytes)).await
+}
+
+fn save_text_file_sync(path: &str, content: &str) -> Result<(), String> {
+    let path_obj = Path::new(path);
+    if path_obj.is_dir() {
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            format!("Path is a directory: {path}"),
+        )
+        .to_json());
+    }
+    let mut file = fs::File::create(path_obj).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to save file: {err}"),
+        )
+        .to_json()
+    })?;
+    file.write_all(content.as_bytes()).map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to write file: {err}"),
+        )
+        .to_json()
+    })?;
+    file.flush().map_err(|err| {
+        Error::new(
+            ErrorCode::InternalError,
+            format!("Failed to flush file: {err}"),
+        )
+        .to_json()
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn save_text_file(path: String, content: String) -> Result<(), String> {
+    run_blocking(move || save_text_file_sync(&path, &content)).await
 }
 
 /// Opens a directory at the given path and returns its contents as a json string.
@@ -3654,5 +3826,32 @@ mod tests_file_system_operation_commands {
         let copied = copy_single_file_buffered(&src, &dst, None).unwrap();
         assert_eq!(copied, payload.len() as u64);
         assert_eq!(fs::read(&dst).unwrap(), payload);
+    }
+
+    #[test]
+    fn test_read_text_file_window_and_save_text_file() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let file_path = temp_dir.path().join("notes.txt");
+        let path_str = file_path.to_str().unwrap();
+
+        save_text_file_sync(path_str, "line1\nline2\nline3\n").unwrap();
+        let win = read_text_file_window_sync(path_str, None, None).unwrap();
+        assert_eq!(win.text, "line1\nline2\nline3\n");
+        assert!(!win.is_large_readonly);
+        assert_eq!(win.offset, 0);
+        assert_eq!(win.bytes_read, 18);
+
+        let offset_win = read_text_file_window_sync(path_str, Some(6), Some(4096)).unwrap();
+        assert_eq!(offset_win.text, "line2\nline3\n");
+        assert_eq!(offset_win.offset, 6);
+
+        let large_path = temp_dir.path().join("large.log");
+        let large_str = large_path.to_str().unwrap();
+        let large_data = vec![b'A'; (TEXT_EDITOR_EDITABLE_LIMIT as usize) + 128];
+        fs::write(&large_path, &large_data).unwrap();
+        let large_win = read_text_file_window_sync(large_str, Some(1024), Some(8192)).unwrap();
+        assert!(large_win.is_large_readonly);
+        assert_eq!(large_win.bytes_read, 8192);
+        assert_eq!(large_win.offset, 1024);
     }
 }

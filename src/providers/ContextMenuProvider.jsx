@@ -1087,6 +1087,33 @@ export default function ContextMenuProvider({ children }) {
                     }
                 }
             },
+            ...(isFile && selectionCount === 1 ? [
+                ...(typeof navigator !== 'undefined' && /Win/i.test(navigator.platform || navigator.userAgent || '') && !isSftpPath(contextTarget.path) ? [{
+                    id: 'open-with',
+                    label: 'Open with...',
+                    icon: 'open',
+                    disabled: isProcessing,
+                    action: async () => {
+                        try {
+                            await invoke('open_with_dialog', { path: contextTarget.path });
+                        } catch (error) {
+                            console.error('Failed to open Open With dialog:', error);
+                            showError(`Failed to open with dialog: ${error.message || error}`);
+                        }
+                    }
+                }] : []),
+                {
+                    id: 'open-text-editor',
+                    label: 'View / Edit (F3)',
+                    icon: 'file',
+                    disabled: isProcessing,
+                    action: () => {
+                        document.dispatchEvent(new CustomEvent('open-text-editor', {
+                            detail: { item: contextTarget }
+                        }));
+                    }
+                }
+            ] : []),
             { type: 'separator' },
             {
                 id: 'copy',

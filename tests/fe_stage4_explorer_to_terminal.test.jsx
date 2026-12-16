@@ -28,7 +28,7 @@ import Terminal from '../src/components/terminal/Terminal';
 import { SettingsContext } from '../src/providers/SettingsProvider';
 import { HistoryContext } from '../src/providers/HistoryProvider';
 import { FileSystemContext } from '../src/providers/FileSystemProvider';
-import SftpProvider from '../src/providers/SftpProvider';
+import SftpProvider, { useSftp } from '../src/providers/SftpProvider';
 import { ThemeContext } from '../src/providers/ThemeProvider';
 
 afterEach(() => {
@@ -289,5 +289,111 @@ describe('Terminal explorer-to-terminal cd synchronization', () => {
                 data: " cd -- '/home/vitakor/MetricScan'\n",
             });
         });
+    });
+
+    test('passes initSync: true to ssh_start_pty when sync is enabled and elevates PTY on sudo directory', async () => {
+        const { showPasswordPrompt } = await import('../src/utils/NotificationSystem');
+        showPasswordPrompt.mockResolvedValue('secret-sudo-pw');
+
+        let sftpApi;
+        function SftpProbe() {
+            sftpApi = useSftp();
+            return null;
+        }
+
+        const renderWithElevated = (currentPath, elevated) => (
+            <SettingsContext.Provider
+                value={{
+                    settings: {
+                        terminal_height: 240,
+                        terminal_sync_explorer_to_terminal: true,
+                    },
+                    updateSetting: vi.fn(),
+                }}
+            >
+                <SftpProvider>
+                    <SftpProbe />
+                    <HistoryContext.Provider value={{ currentPath, navigateTo: vi.fn() }}>
+                        <FileSystemContext.Provider
+                            value={{
+                                loadDirectory: vi.fn().mockResolvedValue(true),
+                                currentDirData: { elevated },
+                            }}
+                        >
+                            <Terminal isOpen={true} onToggle={vi.fn()} />
+                        </FileSystemContext.Provider>
+                    </HistoryContext.Provider>
+                </SftpProvider>
+            </SettingsContext.Provider>
+        );
+
+        const { rerender } = render(renderWithElevated('sftp:SevasTest:/home/vitakor', false));
+
+        await waitFor(() => {
+            expect(mockInvoke).toHaveBeenCalledWith(
+                'ssh_start_pty',
+                expect.objectContaining({ initSync: true })
+            );
+            expect(listeners['ssh-pty-output']).toBeTypeOf('function');
+        });
+
+        act(() => {
+            listeners['ssh-pty-output']({
+                payload: {
+                    session_id: 'pty-1',
+                    data: '\x1b]7;file://db/home/vitakor\x07\x1b]133;A\x07',
+                },
+            });
+        });
+
+        // Cache sudo password via real SftpProvider permission-denied -> ssh_sudo_exec flow
+        mockInvoke.mockImplementation(async (cmd) => {
+            if (cmd === 'load_dir') throw new Error('Permission denied');
+            if (cmd === 'ssh_sudo_exec') return '';
+            if (cmd === 'ssh_elevate_pty') return null;
+            if (cmd === 'ssh_write_pty') return null;
+            return null;
+        });
+
+        await act(async () => {
+            await sftpApi.loadSftpDirectory('sftp:SevasTest:/srv/pg_data');
+        });
+
+        mockInvoke.mockClear();
+
+        rerender(renderWithElevated('sftp:SevasTest:/srv/pg_data', true));
+
+        await waitFor(() => {
+            expect(mockInvoke).toHaveBeenCalledWith(
+                'ssh_elevate_pty',
+                expect.objectContaining({
+                    sessionId: 'pty-1',
+                    sudoPassword: 'secret-sudo-pw',
+                    targetDir: '/srv/pg_data',
+                })
+            );
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith('ssh_write_pty', expect.anything());
+
+        // Subsequent elevated navigation uses regular cd -- without re-elevating
+        mockInvoke.mockClear();
+        act(() => {
+            listeners['ssh-pty-output']({
+                payload: {
+                    session_id: 'pty-1',
+                    data: '\x1b]7;file://db/srv/pg_data\x07\x1b]133;A\x07',
+                },
+            });
+        });
+
+        rerender(renderWithElevated('sftp:SevasTest:/srv/pg_data/log', true));
+
+        await waitFor(() => {
+            expect(mockInvoke).toHaveBeenCalledWith('ssh_write_pty', {
+                sessionId: 'pty-1',
+                data: " cd -- '/srv/pg_data/log'\n",
+            });
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith('ssh_elevate_pty', expect.anything());
     });
 });

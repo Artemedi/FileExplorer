@@ -88,7 +88,18 @@ const computeDirectoryDiff = (leftData, rightData, caseInsensitive = true) => {
 /**
  * DualPane component for side-by-side directory browsing and fast file transfers.
  */
-const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', onColumnsChange, onClose }) => {
+const DualPane = ({
+    viewMode = 'grid',
+    isPreviewOpen = false,
+    searchQuery = '',
+    onColumnsChange,
+    onClose,
+    onActiveStateChange,
+    modifiedDateMode = 'default',
+    onModifiedDateModeChange,
+    groupBy = 'none',
+    onGroupByChange,
+}) => {
     const { volumes, openFile, loadDirectory, currentDirData, getLoadedDirectoryPath, getDirectoryRequestId } = useFileSystem();
     const { currentPath } = useHistory();
     const explorerTabs = useContext(ExplorerTabsContext);
@@ -726,6 +737,18 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
                         detail: { item: target }
                     }));
                 }
+            } else if (e.key === 'F3') {
+                const isLeft = activePane === 'left';
+                const rawItems = isLeft ? leftSelected : rightSelected;
+                const focused = isLeft ? leftFocused : rightFocused;
+                const target = (rawItems && rawItems.length === 1) ? rawItems[0] : (rawItems?.length === 0 ? focused : null);
+                const isDir = target && Boolean(target.isDirectory || target.is_directory || 'sub_file_count' in target);
+                if (target && !isDir) {
+                    e.preventDefault();
+                    document.dispatchEvent(new CustomEvent('open-text-editor', {
+                        detail: { item: target }
+                    }));
+                }
             } else if (e.key === 'Backspace' || (e.altKey && e.key === 'ArrowUp')) {
                 e.preventDefault();
                 handleGoUp(activePane);
@@ -852,6 +875,28 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
 
     const leftItemCount = (displayedLeftData?.directories?.length || 0) + (displayedLeftData?.files?.length || 0);
     const rightItemCount = (displayedRightData?.directories?.length || 0) + (displayedRightData?.files?.length || 0);
+
+    useEffect(() => {
+        if (!onActiveStateChange) return;
+        const isLeft = activePane === 'left';
+        onActiveStateChange({
+            selectedItems: isLeft ? leftSelected : rightSelected,
+            focusedItem: isLeft ? leftFocused : rightFocused,
+            dirData: isLeft ? displayedLeftData : displayedRightData,
+            path: isLeft ? leftPath : rightPath,
+        });
+    }, [
+        onActiveStateChange,
+        activePane,
+        leftSelected,
+        rightSelected,
+        leftFocused,
+        rightFocused,
+        displayedLeftData,
+        displayedRightData,
+        leftPath,
+        rightPath,
+    ]);
 
     return (
         <div className="dual-pane-wrapper">
@@ -1000,6 +1045,10 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
                             onOpenFile={openFile}
                             focusedItem={leftFocused}
                             onSetFocusedItem={setLeftFocused}
+                            modifiedDateMode={modifiedDateMode}
+                            onModifiedDateModeChange={onModifiedDateModeChange}
+                            groupBy={groupBy}
+                            onGroupByChange={onGroupByChange}
                         />
                     </div>
 
@@ -1094,6 +1143,10 @@ const DualPane = ({ viewMode = 'grid', isPreviewOpen = false, searchQuery = '', 
                             onOpenFile={openFile}
                             focusedItem={rightFocused}
                             onSetFocusedItem={setRightFocused}
+                            modifiedDateMode={modifiedDateMode}
+                            onModifiedDateModeChange={onModifiedDateModeChange}
+                            groupBy={groupBy}
+                            onGroupByChange={onGroupByChange}
                         />
                     </div>
 

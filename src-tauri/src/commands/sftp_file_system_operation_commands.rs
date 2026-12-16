@@ -1152,6 +1152,30 @@ pub async fn open_file_sftp(
     .map_err(|e| format!("SFTP task join error: {e}"))?
 }
 
+#[tauri::command]
+pub async fn save_file_sftp(
+    host: String,
+    port: u16,
+    username: String,
+    password: String,
+    file_path: String,
+    content: String,
+) -> Result<String, String> {
+    tokio::task::spawn_blocking(move || {
+        let sftp = connect_to_sftp_via_password(host, port, username, password)?;
+        let mut remote_file = sftp
+            .create(Path::new(&file_path))
+            .map_err(|e| e.to_string())?;
+        remote_file
+            .write_all(content.as_bytes())
+            .map_err(|e| e.to_string())?;
+        remote_file.flush().map_err(|e| e.to_string())?;
+        Ok(format!("Saved {file_path}"))
+    })
+    .await
+    .map_err(|e| format!("SFTP task join error: {e}"))?
+}
+
 fn create_file_sftp_impl(
     host: String,
     port: u16,

@@ -121,8 +121,13 @@ export default function FileSystemProvider({ children }) {
                     return false;
                 }
                 if (sftpData) {
+                    const isNewPath = lastLoadedPathRef.current !== path;
                     setRawDirData(sftpData);
                     lastLoadedPathRef.current = path;
+                    if (isNewPath) {
+                        setSelectedItems([]);
+                        setFocusedItem(null);
+                    }
                     navigateTo(path);
                     options.onCommit?.(sftpData);
                     if (watchedPathRef.current) {
@@ -166,8 +171,13 @@ export default function FileSystemProvider({ children }) {
                 return false;
             }
 
+            const isNewPath = lastLoadedPathRef.current !== path;
             setRawDirData(dirData);
             lastLoadedPathRef.current = path;
+            if (isNewPath) {
+                setSelectedItems([]);
+                setFocusedItem(null);
+            }
             navigateTo(path);
             options.onCommit?.(dirData);
             watchedPathRef.current = path;

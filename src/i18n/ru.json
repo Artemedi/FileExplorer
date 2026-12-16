@@ -109,5 +109,42 @@
     "kindUpload": "Загрузка",
     "kindArchive": "Архивация",
     "kindCommand": "Команда"
+  },
+  "columns": {
+    "dateFormat": "Отображение даты",
+    "dateDefault": "По умолчанию",
+    "dateYear": "Только год",
+    "dateMonth": "Только месяц",
+    "dateTime": "Только время",
+    "dateYearMonth": "Год + месяц",
+    "dateYearMonthTime": "Год + месяц + время",
+    "groupByType": "Группировать по типу",
+    "groupByModified": "Группировать по дате",
+    "clearGrouping": "Сбросить группировку",
+    "rightClickGroup": "ПКМ — группировка по типу",
+    "rightClickModified": "ПКМ — формат даты и группировка"
+  },
+  "details": {
+    "properties": "Свойства",
+    "general": "Основные",
+    "noItem": "Ничего не выбрано",
+    "selectHint": "Выберите объект для просмотра свойств.",
+    "directorySummary": "Сводка по каталогу",
+    "byType": "По типу",
+    "byDate": "По дате",
+    "otherItems": "прочих элементов",
+    "dateRolledUp": "Слишком много уникальных отметок ({count}); сгруппировано по: {mode}."
+  },
+  "editor": {
+    "largeReadonly": "Окно только для чтения",
+    "searchPlaceholder": "Поиск в окне...",
+    "prevChunk": "Назад",
+    "nextChunk": "Вперёд",
+    "jumpOffset": "Позиция в файле",
+    "saved": "Файл сохранён",
+    "saveError": "Не удалось сохранить файл",
+    "loadError": "Не удалось прочитать удалённый файл",
+    "unsavedTitle": "Несохранённые изменения",
+    "unsavedConfirm": "Есть несохранённые изменения. Закрыть без сохранения?"
   }
 }

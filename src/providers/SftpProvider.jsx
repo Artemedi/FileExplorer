@@ -69,6 +69,7 @@ const SftpContext = createContext({
     downloadSftpItem: async () => false,
     uploadSftpItem: async () => false,
     openSftpFile: () => {},
+    saveSftpFile: async () => false,
     downloadAndOpenSftpFile: () => {},
     isSftpPath: () => false,
     parseSftpPath: () => null,
@@ -79,6 +80,7 @@ const SftpContext = createContext({
     executeSshCommand: async () => null,
     runSshSudoOperation: async () => false,
     listDirWithSudo: async () => null,
+    getCachedSudoPassword: () => null,
     startSshPty: async () => null
 });
 
@@ -694,15 +696,23 @@ export default function SftpProvider({ children }) {
         }
     }, [invokeSftp, startOperation, finishOperation]);
 
-    const startSshPty = useCallback(async (connection, workingDir = '.') => {
+    const startSshPty = useCallback(async (connection, workingDir = '.', cols = null, rows = null, initSync = false) => {
         return await invokeSftp('ssh_start_pty', connection, {
             workingDir,
+            ...(typeof cols === 'number' ? { cols } : {}),
+            ...(typeof rows === 'number' ? { rows } : {}),
+            ...(initSync ? { initSync: true } : {}),
             authType: connection.authType || null,
             privateKeyPath: connection.privateKeyPath || null,
             certificatePath: connection.certificatePath || null,
             compressionMode: connection.compressionMode || null
         });
     }, [invokeSftp]);
+
+    const getCachedSudoPassword = useCallback((connection) => {
+        if (!connection?.host) return null;
+        return sudoPasswordCacheRef.current.get(buildSftpConnectionKey(connection)) || null;
+    }, []);
 
     // SFTP file operations
     const createSftpFile = useCallback(async (sftpPath, fileName) => {
@@ -1200,6 +1210,38 @@ export default function SftpProvider({ children }) {
         }
     }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword]);
 
+    const saveSftpFile = useCallback(async (sftpPath, content) => {
+        const parsed = parseSftpPath(sftpPath);
+        if (!parsed || !parsed.connection) return false;
+
+        try {
+            await invokeSftp('save_file_sftp', parsed.connection, {
+                filePath: parsed.remotePath,
+                content
+            });
+            showSuccess('File saved successfully');
+            return true;
+        } catch (error) {
+            if (isPermissionDeniedError(error)) {
+                const elevated = await runSshSudoOperation(
+                    parsed.connection,
+                    'write_file',
+                    parsed.remotePath,
+                    null,
+                    content
+                );
+                if (elevated) {
+                    showSuccess('File saved with sudo');
+                    return true;
+                }
+            }
+            const errMsg = getErrorMessage(error);
+            console.error('Failed to save SFTP file:', errMsg);
+            showError(`Failed to save file: ${errMsg}`);
+            return false;
+        }
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, runSshSudoOperation]);
+
     const downloadAndOpenSftpFile = useCallback(async (sftpPath, openFile = true) => {
         const parsed = parseSftpPath(sftpPath);
         if (!parsed || !parsed.connection) {
@@ -1251,6 +1293,7 @@ export default function SftpProvider({ children }) {
         downloadSftpItem,
         uploadSftpItem,
         openSftpFile,
+        saveSftpFile,
         downloadAndOpenSftpFile,
         isSftpPath,
         parseSftpPath,
@@ -1261,6 +1304,7 @@ export default function SftpProvider({ children }) {
         executeSshCommand,
         runSshSudoOperation,
         listDirWithSudo,
+        getCachedSudoPassword,
         startSshPty
     };
 

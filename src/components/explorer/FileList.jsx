@@ -1,10 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { getFileType } from '../../utils/formatters';
+import { MODIFIED_DATE_MODES, groupFileItems } from '../../utils/fileGrouping';
 import { joinPath, normalizePath } from '../../utils/pathUtils';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useContextMenu } from '../../providers/ContextMenuProvider';
 import { useSettings } from '../../providers/SettingsProvider';
+import { useTranslation } from '../../i18n';
 import { showError, showSuccess } from '../../utils/NotificationSystem';
 import { invoke } from '@tauri-apps/api/core';
 import FileItem from './FileItem';
@@ -59,6 +61,10 @@ const FileList = ({
     isActive = true,
     targetDirectory,
     onRefresh,
+    modifiedDateMode: controlledDateMode,
+    onModifiedDateModeChange,
+    groupBy: controlledGroupBy,
+    onGroupByChange,
 }) => {
     const fs = useFileSystem();
     const selectedItems = customSelectedItems !== undefined ? customSelectedItems : fs.selectedItems;
@@ -72,6 +78,16 @@ const FileList = ({
     const { openContextMenu } = useContextMenu();
     const { currentPath } = useHistory();
     const { settings } = useSettings();
+    const { t } = useTranslation();
+    const [localDateMode, setLocalDateMode] = useState('default');
+    const [localGroupBy, setLocalGroupBy] = useState('none');
+    const modifiedDateMode = controlledDateMode !== undefined ? controlledDateMode : localDateMode;
+    const groupBy = controlledGroupBy !== undefined ? controlledGroupBy : localGroupBy;
+    const setModifiedDateMode = onModifiedDateModeChange || setLocalDateMode;
+    const setGroupBy = onGroupByChange || setLocalGroupBy;
+    const [headerMenu, setHeaderMenu] = useState(null); // { column: 'type' | 'modified', x, y }
+    const [collapsedGroups, setCollapsedGroups] = useState(() => new Set());
+    const headerMenuRef = useRef(null);
     const [sortConfig, setSortConfig] = useState(() => ({
         key: mapSettingSortKey(settings?.sort_by),
         direction: mapSettingSortDirection(settings?.sort_direction),
@@ -249,6 +265,53 @@ const FileList = ({
             return 0;
         });
     }, [data, sortConfig]);
+
+    const groupedResult = useMemo(() => {
+        if (!sortedItems.length || groupBy === 'none') return null;
+        return groupFileItems(sortedItems, groupBy, modifiedDateMode);
+    }, [sortedItems, groupBy, modifiedDateMode]);
+
+    useEffect(() => {
+        if (!headerMenu) return;
+        const handleOutside = (e) => {
+            if (headerMenuRef.current && !headerMenuRef.current.contains(e.target)) {
+                setHeaderMenu(null);
+            }
+        };
+        const handleEsc = (e) => {
+            if (e.key === 'Escape') setHeaderMenu(null);
+        };
+        document.addEventListener('mousedown', handleOutside);
+        document.addEventListener('keydown', handleEsc);
+        return () => {
+            document.removeEventListener('mousedown', handleOutside);
+            document.removeEventListener('keydown', handleEsc);
+        };
+    }, [headerMenu]);
+
+    const openColumnHeaderMenu = (column, e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        setHeaderMenu({ column, x: e.clientX, y: e.clientY });
+    };
+
+    const toggleGroupCollapsed = (groupKey) => {
+        setCollapsedGroups((prev) => {
+            const next = new Set(prev);
+            if (next.has(groupKey)) next.delete(groupKey);
+            else next.add(groupKey);
+            return next;
+        });
+    };
+
+    const DATE_MODE_LABELS = {
+        default: t('columns.dateDefault', 'Default'),
+        year: t('columns.dateYear', 'Year only'),
+        month: t('columns.dateMonth', 'Month only'),
+        time: t('columns.dateTime', 'Time only'),
+        'year-month': t('columns.dateYearMonth', 'Year + Month'),
+        'year-month-time': t('columns.dateYearMonthTime', 'Year + Month + Time'),
+    };
 
     /**
      * Handles click on the container (empty space)
@@ -773,23 +836,111 @@ const FileList = ({
                             )}
                         </div>
                         <div
-                            className={`file-list-column column-type ${sortConfig.key === 'type' ? `sorted-${sortConfig.direction}` : ''}`}
+                            className={`file-list-column column-type ${sortConfig.key === 'type' ? `sorted-${sortConfig.direction}` : ''} ${groupBy === 'type' ? 'is-grouped' : ''}`}
                             onClick={() => handleSort('type')}
+                            onContextMenu={(e) => openColumnHeaderMenu('type', e)}
+                            title={t('columns.rightClickGroup', 'Right-click to group by Type')}
                         >
                             Type
+                            {groupBy === 'type' && <span className="column-group-badge">⊞</span>}
                             {sortConfig.key === 'type' && (
                                 <span className={`sort-icon sort-${sortConfig.direction}`}></span>
                             )}
                         </div>
                         <div
-                            className={`file-list-column column-modified ${sortConfig.key === 'last_modified' ? `sorted-${sortConfig.direction}` : ''}`}
+                            className={`file-list-column column-modified ${sortConfig.key === 'last_modified' ? `sorted-${sortConfig.direction}` : ''} ${groupBy === 'modified' ? 'is-grouped' : ''}`}
                             onClick={() => handleSort('last_modified')}
+                            onContextMenu={(e) => openColumnHeaderMenu('modified', e)}
+                            title={t('columns.rightClickModified', 'Right-click for date format and grouping')}
                         >
                             Modified
+                            {modifiedDateMode !== 'default' && (
+                                <span className="column-mode-badge">{DATE_MODE_LABELS[modifiedDateMode] || modifiedDateMode}</span>
+                            )}
+                            {groupBy === 'modified' && <span className="column-group-badge">⊞</span>}
                             {sortConfig.key === 'last_modified' && (
                                 <span className={`sort-icon sort-${sortConfig.direction}`}></span>
                             )}
                         </div>
+                    </div>
+                )}
+
+                {headerMenu && (
+                    <div
+                        ref={headerMenuRef}
+                        className="column-header-menu"
+                        role="menu"
+                        style={{ left: `${headerMenu.x}px`, top: `${headerMenu.y}px` }}
+                    >
+                        {headerMenu.column === 'type' && (
+                            <>
+                                <button
+                                    type="button"
+                                    className={`column-header-menu-item ${groupBy === 'type' ? 'active' : ''}`}
+                                    onClick={() => {
+                                        setGroupBy(groupBy === 'type' ? 'none' : 'type');
+                                        setHeaderMenu(null);
+                                    }}
+                                >
+                                    <span>{groupBy === 'type' ? '✓ ' : ''}{t('columns.groupByType', 'Group by Type')}</span>
+                                </button>
+                                {groupBy !== 'none' && (
+                                    <button
+                                        type="button"
+                                        className="column-header-menu-item"
+                                        onClick={() => {
+                                            setGroupBy('none');
+                                            setHeaderMenu(null);
+                                        }}
+                                    >
+                                        <span>{t('columns.clearGrouping', 'Clear Grouping')}</span>
+                                    </button>
+                                )}
+                            </>
+                        )}
+                        {headerMenu.column === 'modified' && (
+                            <>
+                                <div className="column-header-menu-title">
+                                    {t('columns.dateFormat', 'Date Display')}
+                                </div>
+                                {MODIFIED_DATE_MODES.map((mode) => (
+                                    <button
+                                        key={mode}
+                                        type="button"
+                                        className={`column-header-menu-item ${modifiedDateMode === mode ? 'active' : ''}`}
+                                        onClick={() => {
+                                            setModifiedDateMode(mode);
+                                            setHeaderMenu(null);
+                                        }}
+                                    >
+                                        <span>{modifiedDateMode === mode ? '✓ ' : ''}{DATE_MODE_LABELS[mode]}</span>
+                                    </button>
+                                ))}
+                                <div className="column-header-menu-sep" />
+                                <button
+                                    type="button"
+                                    className={`column-header-menu-item ${groupBy === 'modified' ? 'active' : ''}`}
+                                    onClick={() => {
+                                        setGroupBy(groupBy === 'modified' ? 'none' : 'modified');
+                                        setHeaderMenu(null);
+                                    }}
+                                >
+                                    <span>{groupBy === 'modified' ? '✓ ' : ''}{t('columns.groupByModified', 'Group by Modified')}</span>
+                                </button>
+                                {groupBy !== 'none' && (
+                                    <button
+                                        type="button"
+                                        className="column-header-menu-item"
+                                        onClick={() => {
+                                            setGroupBy('none');
+                                            setHeaderMenu(null);
+                                        }}
+                                    >
+                                        <span>{t('columns.clearGrouping', 'Clear Grouping')}</span>
+                                    </button>
+                                )}
+                            </>
+                        )}
                     </div>
                 )}
 
@@ -800,19 +951,60 @@ const FileList = ({
                     aria-multiselectable="true"
                     className={`file-list view-mode-${viewMode.toLowerCase()} scrollable-content`}
                 >
-                    {sortedItems.map((item, index) => (
-                        <FileItem
-                            key={item.path}
-                            item={item}
-                            viewMode={viewMode}
-                            isSelected={selectedItems.some(selected => selected.path === item.path)}
-                            isFocused={focusedItem && focusedItem.path === item.path}
-                            onRefresh={onRefresh}
-                            onClick={(e) => handleItemClick(e, item, index, false)}
-                            onDoubleClick={(e) => handleItemClick(e, item, index, true)}
-                            onContextMenu={handleContextMenu}
-                        />
-                    ))}
+                    {groupedResult ? (
+                        groupedResult.groups.map((group) => {
+                            const isCollapsed = collapsedGroups.has(group.key);
+                            return (
+                                <div key={group.key} className="file-group-section">
+                                    <button
+                                        type="button"
+                                        className="file-group-header"
+                                        onClick={() => toggleGroupCollapsed(group.key)}
+                                    >
+                                        <span className="file-group-chevron">{isCollapsed ? '▸' : '▾'}</span>
+                                        <span className="file-group-title">{group.label}</span>
+                                        <span className="file-group-count">({group.items.length})</span>
+                                    </button>
+                                    {!isCollapsed && (
+                                        <div className={`file-group-items view-mode-${viewMode.toLowerCase()}`}>
+                                            {group.items.map((item) => {
+                                                const flatIndex = sortedItems.findIndex((s) => s.path === item.path);
+                                                return (
+                                                    <FileItem
+                                                        key={item.path}
+                                                        item={item}
+                                                        viewMode={viewMode}
+                                                        modifiedDateMode={modifiedDateMode}
+                                                        isSelected={selectedItems.some(selected => selected.path === item.path)}
+                                                        isFocused={focusedItem && focusedItem.path === item.path}
+                                                        onRefresh={onRefresh}
+                                                        onClick={(e) => handleItemClick(e, item, flatIndex, false)}
+                                                        onDoubleClick={(e) => handleItemClick(e, item, flatIndex, true)}
+                                                        onContextMenu={handleContextMenu}
+                                                    />
+                                                );
+                                            })}
+                                        </div>
+                                    )}
+                                </div>
+                            );
+                        })
+                    ) : (
+                        sortedItems.map((item, index) => (
+                            <FileItem
+                                key={item.path}
+                                item={item}
+                                viewMode={viewMode}
+                                modifiedDateMode={modifiedDateMode}
+                                isSelected={selectedItems.some(selected => selected.path === item.path)}
+                                isFocused={focusedItem && focusedItem.path === item.path}
+                                onRefresh={onRefresh}
+                                onClick={(e) => handleItemClick(e, item, index, false)}
+                                onDoubleClick={(e) => handleItemClick(e, item, index, true)}
+                                onContextMenu={handleContextMenu}
+                            />
+                        ))
+                    )}
                 </div>
             </div>
         </div>

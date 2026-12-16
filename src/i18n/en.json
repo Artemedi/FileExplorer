@@ -109,5 +109,42 @@
     "kindUpload": "Upload",
     "kindArchive": "Archive",
     "kindCommand": "Command"
+  },
+  "columns": {
+    "dateFormat": "Date Display",
+    "dateDefault": "Default",
+    "dateYear": "Year only",
+    "dateMonth": "Month only",
+    "dateTime": "Time only",
+    "dateYearMonth": "Year + Month",
+    "dateYearMonthTime": "Year + Month + Time",
+    "groupByType": "Group by Type",
+    "groupByModified": "Group by Modified",
+    "clearGrouping": "Clear Grouping",
+    "rightClickGroup": "Right-click to group by Type",
+    "rightClickModified": "Right-click for date format and grouping"
+  },
+  "details": {
+    "properties": "Properties",
+    "general": "General",
+    "noItem": "No Item Selected",
+    "selectHint": "Select an item to view its details.",
+    "directorySummary": "Directory Summary",
+    "byType": "By Type",
+    "byDate": "By Date",
+    "otherItems": "other items",
+    "dateRolledUp": "Too many unique timestamps ({count}); aggregated by {mode}."
+  },
+  "editor": {
+    "largeReadonly": "Read-only window",
+    "searchPlaceholder": "Find in view...",
+    "prevChunk": "Prev",
+    "nextChunk": "Next",
+    "jumpOffset": "Jump position",
+    "saved": "File saved",
+    "saveError": "Failed to save file",
+    "loadError": "Failed to read remote file",
+    "unsavedTitle": "Unsaved Changes",
+    "unsavedConfirm": "You have unsaved changes. Discard and close?"
   }
 }

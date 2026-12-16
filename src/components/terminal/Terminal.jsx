@@ -218,7 +218,7 @@ const resolveTerminalCdPath = (targetPath, basePath) => {
  */
 const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
     const { currentPath, navigateTo } = useHistory();
-    const { loadDirectory, getDirectoryRequestId } = useFileSystem();
+    const { loadDirectory, getDirectoryRequestId, currentDirData } = useFileSystem();
     const explorerTabs = useContext(ExplorerTabsContext);
     const explorerScope = explorerTabs?.scope;
     // Standalone Terminal consumers have a single implicit Explorer owner.
@@ -232,7 +232,7 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
     directoryRequestIdRef.current = getDirectoryRequestId;
     const lastExplorerRevisionRef = useRef(null);
     const { settings, updateSetting } = useSettings();
-    const { isSftpPath, parseSftpPath, createSftpUrl, executeSshCommand, startSshPty } = useSftp();
+    const { isSftpPath, parseSftpPath, createSftpUrl, executeSshCommand, startSshPty, getCachedSudoPassword } = useSftp();
     const parsedSftp = isSftpPath(currentPath) ? parseSftpPath(currentPath) : null;
     const currentPathRef = useRef(currentPath);
     currentPathRef.current = currentPath;
@@ -275,6 +275,7 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
     const sshHomeDirRef = useRef(new Map());
     const lastFailedSyncDirRef = useRef(new Map());
     const forceSyncNextOscRef = useRef(new Set());
+    const ptyElevatedRef = useRef(new Set());
 
     const loadDirectoryRef = useRef(loadDirectory);
     loadDirectoryRef.current = loadDirectory;
@@ -366,6 +367,7 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
         shellHookSeenRef.current.delete(sessionId);
         ptyInputPendingRef.current.delete(sessionId);
         manualHookRequestsRef.current.delete(sessionId);
+        ptyElevatedRef.current.delete(sessionId);
     };
 
     const pausePtyInput = (sessionId, queue, error) => {
@@ -1036,6 +1038,28 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
                     : null;
                 if (normalizedTarget === '~' ? currentPtyDir !== null : normalizedTarget !== currentPtyDir) {
                     const pending = { target: normalizedTarget };
+                    if (currentDirData?.elevated === true && !ptyElevatedRef.current.has(sid)) {
+                        const cachedSudo = getCachedSudoPassword?.(parsedSftp.connection);
+                        if (cachedSudo) {
+                            ptyElevatedRef.current.add(sid);
+                            explorerCdRef.current.set(sid, pending);
+                            shellIdleRef.current.set(sid, false);
+                            clientLogger.info('terminal.sync', `Elevating SSH PTY for sudo directory: ${normalizedTarget}`);
+                            invoke('ssh_elevate_pty', {
+                                sessionId: sid,
+                                sudoPassword: cachedSudo,
+                                targetDir: normalizedTarget === '~' ? null : normalizedTarget,
+                                ...epochArgs(sid),
+                            }).catch(() => {
+                                ptyElevatedRef.current.delete(sid);
+                                if (explorerCdRef.current.get(sid) === pending) {
+                                    explorerCdRef.current.delete(sid);
+                                }
+                                shellIdleRef.current.set(sid, true);
+                            });
+                        }
+                        return;
+                    }
                     explorerCdRef.current.set(sid, pending);
                     shellIdleRef.current.set(sid, false);
                     clientLogger.info('terminal.sync', `Explorer -> Terminal cd: ${normalizedTarget}`);
@@ -1049,7 +1073,7 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
         } else if (activeTabIdRef.current.startsWith('ssh:')) {
             selectTerminalTab(terminalTabsRef.current.find((tab) => !tab.sshConnection)?.id || 'local');
         }
-    }, [currentPath, explorerTabId, explorerHome, explorerScope?.revision, explorerScope?.switching, parsedSftp?.connection?.name, parsedSftp?.connection?.host, parsedSftp?.connection?.username, parsedSftp?.connection?.port, parsedSftp?.remotePath, settings?.terminal_sync_explorer_to_terminal]);
+    }, [currentPath, currentDirData?.elevated, explorerTabId, explorerHome, explorerScope?.revision, explorerScope?.switching, parsedSftp?.connection?.name, parsedSftp?.connection?.host, parsedSftp?.connection?.username, parsedSftp?.connection?.port, parsedSftp?.remotePath, settings?.terminal_sync_explorer_to_terminal]);
 
     const startTabPty = async (tab) => {
         if (!ptyListenersReady || !tab?.sshConnection || tab.ptySessionId ||
@@ -1061,7 +1085,10 @@ const Terminal = ({ isOpen, onToggle, explorerVisible = true }) => {
         pendingPtyStartsRef.current.set(tabId, attempt);
         updateTab(tabId, { ptyStatus: 'connecting', ptyDisabledManually: false, ptyWriteError: null, sshConfirmedDir: null });
         try {
-            const sid = await startSshPty(tab.sshConnection, tab.sshWorkingDir || '.', 100, 30);
+            const shouldInitSync = Boolean(
+                tab.sshFollowsExplorer && settings?.terminal_sync_explorer_to_terminal !== false
+            );
+            const sid = await startSshPty(tab.sshConnection, tab.sshWorkingDir || '.', 100, 30, shouldInitSync);
             if (pendingPtyStartsRef.current.get(tabId) !== attempt) {
                 if (sid) await invoke('ssh_close_pty', { sessionId: sid }).catch(() => {});
                 return;
