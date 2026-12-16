@@ -1,239 +1,156 @@
 <div align="center">
 
-# 🚀 Fast File Explorer
+# 🚀 Explr — Быстрый файловый менеджер
 
-<img src="./src-tauri/assets/images/original.png" alt="Rust Logo" width="100"/>
-  
+<img src="./src-tauri/assets/images/original.png" alt="Логотип Explr" width="100"/>
+
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
+[![Release](https://img.shields.io/badge/Release-v0.2.25-blue.svg)](https://github.com/Artemedi/FileExplorer/releases/tag/v0.2.25)
 
-**A fast file explorer built with Rust and Tauri**
+**Высокопроизводительный кроссплатформенный файловый менеджер на Rust, Tauri v2 и React 19**
 
-<img src="assets/screenshot_ThisPC.png" alt="Fast Search Feature" width="1000px"/>
+<img src="./assets/screenshots/01-main-explorer.png" alt="Главное окно Explr" width="1000px"/>
 
 </div>
-
-## ✨ Features
-
-- **🚀 Blazing Fast Search**: Multiple search algorithms with ~15ms response time vs 3min 45sec for Windows Explorer
-- **🔍 Advanced Search Engine**: 
-  - Fast fuzzy search with ART (Adaptive Radix Tree) implementation
-  - LRU caching for optimal performance
-  - Multiple search algorithms for different use cases
-- **📁 Comprehensive File Operations**: Copy, move, delete, rename with interactive conflict resolution (Replace / Insert Duplicate / Rename Original / Skip) and robust error handling
-- **⚖️ Dual-Pane & Directory Compare**: Side-by-side browsing with case-insensitive diffing (`size` + `last_modified`), `Diff Only` filter, and `F5`/`Shift+F6` transfers
-- **🌐 SFTP, SSH & SMB/UNC Network Shares**:
-  - Full SFTP support with `Password`, `SSH Key`, `Key + Certificate`, `SSH Agent`, and `Guest` authentication stored securely in OS `keyring`
-  - Per-operation `sudo` elevation and adaptive `zstd` / `zlib` transfer compression
-  - Native Windows SMB / UNC network share mounting (`\\server\share`) with live TCP latency/reachability monitoring and `0-9 · A-Z · А-Я` grouping
-- **💻 Multi-Tab Embedded Terminal (`xterm.js` + WebGL)**: Per-context tabs (`Local` / `SSH`), auto-launched interactive SSH PTY (`mc`, `btop`, `htop`, `sudo`), fullscreen mode, directory sync with the explorer, and one-click `Ext SSH` native terminal launch
-- **💾 Disk & Partition Manager**: Physical disk/partition layout inspection (`GPT`/`MBR`), formatting (`NTFS`, `exFAT`, `FAT32`, `ReFS`, `ext4`, `xfs`, `btrfs`, `f2fs`, `swap`), partition create/resize/delete, raw `.img` / Zstd `.img.zst` imaging (local, UNC, SFTP), and cloning with system-disk safety guards
-- **🔐 Advanced Permissions**: File and directory permission management
-- **📊 File Metadata**: Comprehensive metadata viewing and management
-- **🔨 File Hashing**: MD5, SHA2, and CRC32 hash generation for file integrity
-- **📄 File Templates**: Template system for creating new files
-- **👁️ File Preview**: Built-in preview system for various file types (spotlight-like)
-- **💾 Volume Operations**: Drive management, safe eject, and volume operations
-
-- **⚙️ Customizable Settings**: Extensive configuration options
-- **🎨 Modern UI**: React-based interface with context menus and responsive design
-- **⚡ Real-Time File Watching**: Automatic live directory updates powered by the Rust `notify` engine
-- **🛡️ Modernized Rust Core**: Memory-safe zero-unsafe ASCII mapping, `std::sync::{LazyLock, OnceLock}`, and `thiserror` structured error handling
-
-## 🔍 Current Status
-
-Cross platform compatibility is supported across Linux distros, macOS, and Windows. Automated CI/CD tests all pull requests and builds release installers for Windows (`.msi`, `.exe`), macOS (`.dmg`), and Linux (`.deb`, `.rpm`, `.AppImage`).
-
-## 🏗️ Architecture
-
-This is a Tauri v2 application with a **Rust backend** and **React + TypeScript frontend**:
-
-### Backend (Rust)
-- **Search Engine**: Multiple algorithms (Fast Fuzzy + ART Adaptive Radix Tree) with LRU caching
-- **File System Operations**: Local file operations with real-time `notify` directory watcher
-- **SFTP Integration**: Remote file system operations, background uploads/downloads
-- **Command System**: Modular command handlers for different operations
-- **Error Handling**: Centralized error management with `thiserror = "2"` and standardized error codes
-
-### Frontend (React + TypeScript)
-- **TypeScript Integration**: Strong contract types mirroring backend Rust structs
-- **Provider Pattern**: Hierarchical context providers for state management
-- **Real-Time Synchronization**: Live Tauri event listeners with debounced auto-reload
-- **Modern UI**: Component-based architecture with custom hooks and dark mode support
-
-## 🛠️ Installation
-
-### Download Prebuilt Binaries
-
-Pre-compiled, signed packages are available for download from the [Releases page](https://github.com/Artemedi/FileExplorer/releases):
-- **Windows**: `.msi` (Windows Installer) and `.exe` (NSIS setup)
-- **macOS**: `.dmg` disk image
-- **Linux**: `.deb`, `.rpm`, and `.AppImage`
 
 ---
 
-## Installation from source
+## ✨ Основные возможности
 
-### Prerequisites for installing from source
+- **🚀 Мгновенный поиск:** индексирующий движок на Rust (ART — Adaptive Radix Tree + Fast Fuzzy + LRU-кэш) с временем отклика ~15 мс.
+- **📁 Полный набор файловых операций:** копирование, перемещение, удаление, переименование, архивирование `.zip`, интерактивное разрешение конфликтов (`Заменить` / `Вставить дубликат` / `Переименовать оригинал` / `Пропустить`) и пункт контекстного меню **«Открыть с помощью...»** для Windows.
+- **📝 Текстовый редактор и просмотрщик больших файлов (`F3`):** быстрое редактирование локальных и SFTP-файлов (`Ctrl+S`, `Ctrl+F`), а для файлов свыше 2 MiB — потоковое окно по `256 KiB` с постоянным расходом памяти (`BigText`-подход).
+- **⚖️ Двухпанельный режим и сравнение каталогов:** параллельная работа в двух панелях, перенос `F5` / `Shift+F6`, Drag & Drop и сравнение каталогов по размеру и дате (`Diff Only`).
+- **📊 Гибкая группировка и сводка каталога:** выбор формата отображения даты в колонке **Modified** (`Только год`, `Только месяц`, `Только время`, `Год + месяц`, `Год + месяц + время`), группировка по **Type** и **Modified**, а также автоматическая **Сводка каталога** в панели `Properties` с защитой от переполнения кардинальности.
+- **⏳ Индикатор фоновых операций:** компактная пилюля в верхней панели с раскрывающимся списком для одновременного отслеживания десятков операций (копирование, SFTP-передачи, архивация).
+- **🌐 SFTP, SSH и сетевые диски SMB/UNC:**
+  - Аутентификация `Password`, `SSH Key`, `Key + Certificate`, `SSH Agent` и `Guest` с хранением секретов в системном `keyring`.
+  - Автоматический `sudo`-fallback, проверка отпечатков хостов и адаптивное сжатие `zstd` / `zlib`.
+  - Подключение Windows-шар `\\server\share` с живым мониторингом TCP-доступности.
+- **💻 Встроенный терминал (`xterm.js` + WebGL):** вкладки `Local` и `SSH`, полноценный интерактивный SSH PTY (`mc`, `htop`, `sudo`), автосинхронизация каталогов при подключении и авто-повышение прав PTY при работе в `sudo`-каталогах.
+- **💾 Менеджер дисков и разделов:** инспекция физических дисков (`GPT`/`MBR`), форматирование (`NTFS`, `exFAT`, `FAT32`, `ReFS`, `ext4`, `xfs`, `btrfs`, `f2fs`, `swap`), изменение размера и создание образов `.img` / `.img.zst` (локально, SMB и SFTP).
+- **⚡ Наблюдение в реальном времени:** автоматическое обновление каталогов через движок `notify` и потоковые события Tauri.
 
-- [NodeJS](https://nodejs.org/) (stable version)
-- [Rust](https://www.rust-lang.org/) (stable version)
-- [Tauri CLI](https://tauri.app/v1/guides/getting-started/prerequisites/) (version >2.4.0)
-- [Cargo](https://doc.rust-lang.org/cargo/getting-started/installation.html) (comes with Rust)
-- [Vite](https://vitejs.dev/guide/#scaffolding-your-first-vite-project) (comes with Tauri CLI)
+> 📖 Подробное описание всех экранов и горячих клавиш см. в [**Руководстве пользователя**](./docs/USER_GUIDE.md) и [**оглавлении документации**](./docs/README.md).
 
-Other required dependencies are installed automatically by the Tauri CLI. If they are not please
-contact us.
+---
 
-### Install with compiling from source
+## 📸 Скриншоты компонентов
 
-Note that on macOS you need XCode installed with the build tools.
+<table>
+  <tr>
+    <td width="50%">
+      <strong>Двухпанельный режим и сравнение</strong><br/>
+      <img src="./assets/screenshots/02-dual-pane-compare.png" alt="Двухпанельный режим"/>
+    </td>
+    <td width="50%">
+      <strong>Группировка и форматы даты</strong><br/>
+      <img src="./assets/screenshots/03-grouping-and-date-modes.png" alt="Группировка и форматы даты"/>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Сводка каталога в Properties</strong><br/>
+      <img src="./assets/screenshots/04-properties-directory-summary.png" alt="Сводка каталога"/>
+    </td>
+    <td width="50%">
+      <strong>Текстовый редактор по F3</strong><br/>
+      <img src="./assets/screenshots/05-text-editor-f3.png" alt="Редактор F3"/>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>Индикатор фоновых операций</strong><br/>
+      <img src="./assets/screenshots/06-operations-indicator.png" alt="Индикатор фоновых операций"/>
+    </td>
+    <td width="50%">
+      <strong>Встроенный терминал</strong><br/>
+      <img src="./assets/screenshots/07-terminal-ssh.png" alt="Встроенный терминал"/>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%">
+      <strong>«Этот компьютер» и диски</strong><br/>
+      <img src="./assets/screenshots/08-this-pc-and-disks.png" alt="Этот компьютер и диски"/>
+    </td>
+    <td width="50%">
+      <strong>Быстрый глобальный поиск</strong><br/>
+      <img src="./assets/screenshots/10-global-search.png" alt="Глобальный поиск"/>
+    </td>
+  </tr>
+</table>
+
+---
+
+## 🏗️ Архитектура
+
+Приложение построено на базе **Tauri v2** (**Rust**-бэкенд + **React 19** фронтенд с JSDoc/TypeScript проверкой):
+
+- **Бэкенд (`src-tauri/src/`):**
+  - `commands/` — модульные Tauri-команды (ФС, SFTP, SSH PTY, тома/диски, поиск, предпросмотр, хэши, шаблоны, буфер обмена, интеграция с ОС).
+  - `search_engine/` — Adaptive Radix Tree, Fast Fuzzy, LRU-кэш и асинхронный индексатор.
+  - `state/` — управление настройками, индексатором и атомарной записью.
+  - `error_handling/` — централизованные структурированные ошибки (`thiserror` + `ErrorCode`).
+- **Фронтенд (`src/`):**
+  - `providers/` — иерархия контекстов (`FileSystemProvider`, `SftpProvider`, `OperationsProvider`, `ContextMenuProvider`, `HistoryProvider`, `SettingsProvider`, `ThemeProvider`).
+  - `components/` — модульные UI-компоненты (`explorer`, `editor`, `terminal`, `thisPc`, `network`, `search`, `settings`, `preview`, `common`).
+  - `i18n/` — симметричная локализация (`ru.json`, `en.json`).
+
+---
+
+## 🛠️ Установка
+
+### Готовые сборки (Releases)
+
+Установщики для Windows, macOS и Linux доступны на странице [GitHub Releases](https://github.com/Artemedi/FileExplorer/releases):
+- **Windows:** `.exe` (NSIS) и `.msi`
+- **macOS:** `.dmg` (Apple Silicon) и `.app.tar.gz`
+- **Linux:** `.AppImage`, `.deb` и `.rpm`
+
+### Сборка из исходников
+
+#### Предварительные требования
+- [Node.js](https://nodejs.org/) (рекомендуется LTS 22+)
+- [Rust](https://www.rust-lang.org/) (stable) и `cargo`
+- Tauri CLI v2 (`@tauri-apps/cli` уже включён в `devDependencies`)
+- На Linux дополнительно требуются системные библиотеки WebKitGTK (`libwebkit2gtk-4.1-dev`, `libssl-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev`).
+- На macOS — Xcode Command Line Tools.
 
 ```bash
-# Install Tauri CLI
-cargo install tauri-cli # The version should be >2.4.0 if not already installed
+# Установка зависимостей фронтенда
+npm ci
 
-# Build for production
-cargo tauri build
+# Запуск в режиме разработки
+npm run tauri dev
+
+# Продакшн-сборка установщика
+npm run tauri build
 ```
 
-Go into the build directory and run the created binary. The binary is located in
-`FileExplorer/src-tauri/target/release/bundle/`. The name of the binary is `file-explorer` or
+Готовые пакеты появятся в каталоге `src-tauri/target/release/bundle/`.
 
-### 🐧 Linux
+---
 
-Under Linux the given command generates an `.deb`, `.rpm`, `AppImage` in the
-`FileExplorer/src-tauri/target/release/bundle` folder. Select the one which fits your distribution.
-Either run the AppImage, Binary or install the `.deb` or `.rpm` package.
-
-#### For the `AppImage`
+## 🧪 Тестирование и проверки качества
 
 ```bash
-#Make sure the image is runnable
-chmod +x yourapp-x.y.z.AppImage
-#Run the image. After that it should behaving like a native application
-./yourapp-x.y.z.AppImage
+# Аудит контрактов фронтенд/Rust + тесты Vitest
+npm test -- --run
+
+# Проверка типов (tsc --noEmit)
+npm run typecheck
+
+# Сборка фронтенда
+npm run build
+
+# Проверки Rust-бэкенда
+cargo fmt --manifest-path src-tauri/Cargo.toml --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
 ```
 
-Recommended is to use the binary created in `FileExplorer/src-tauri/target/release/src-tauri`. Give
-it executable permissions and then run it from the terminal. You can also put it into your user
-binaries folder, e.g. `~/bin`, and add it to your PATH variable.
+---
 
-### 🍎 macOS
+## 📄 Лицензия
 
-```bash
-# Install Tauri CLI
-cargo install tauri-cli # The version should be >2.4.0 if not already installed
-
-# Build for production
-cargo tauri build
-```
-
-Tauri creates an `.dmg` or `.app` bundle under the folder
-`FileExplorer/src-tauri/target/release/bundle/macos/`. Recommended is to use the binary created in
-`FileExplorer/src-tauri/target/release/src-tauri`. Give it executable permissions and then run it
-from the terminal. You can also put it into your user binaries folder, e.g. `~/bin`, and add it to
-your PATH variable.
-
-### 🪟 Windows
-
-This generates an installer for your system, which lays in
-`FileExplorer/src-tauri/target/release/bundle/msi/`. There should be an `.exe` or `.msi` which is
-called `file-explorer`. To install it you need to double click the file and install like any other
-application. Then you can completely remove the `FileExplorer` folder.
-
-### Development Setup
-
-```bash
-# Install Tauri CLI
-cargo install tauri-cli # The version should be >2.4.0
-
-# Build for production
-cargo tauri build
-
-# Run the development server
-cargo tauri dev
-```
-
-### Testing and Development Commands
-
-The project uses feature flags for different configurations:
-
-```bash
-# Run all tests including long-running ones
-cargo test --features full
-
-# Run with benchmark features
-cargo test --features benchmarks
-
-# Enable all logging during tests
-cargo test --features log-all
-```
-
-Available feature combinations:
-- `full` - All features including long tests, benchmarks, and file opening
-- `log-search` - Enable search progress and error logging
-- `log-index` - Enable indexing progress and error logging
-
-## 📸 Images
-
-<div align="center">
-<img src="assets/screenshot_details.png" width="700px"/>
-
-<img src="assets/screenshot_overview.png" width="700px"/>
-
-<img src="assets/screenshot_terminal.png" width="700px"/>
-
-<img src="assets/screenshot_settings.png" width="700px"/>
-</div>
-
-## 📄 History
-
-The Explorer was started as a project from the youtuber
-[Connaticus](https://www.youtube.com/@conaticus). He documented parts of his development journey
-online in two Videos:
-[I Made a FAST File Explorer](https://youtu.be/Z60f2g-COJY?si=PHWogkV1R_wD8dza) and
-[How I RUINED My Rust Project](https://youtu.be/4wdAZQROc4A?si=9ksfN2TcxdDI41BD).
-
-Lots of changes were made in the course of the InformatiCup from the year 2025. It is a competition
-in Germany. The given task was to contribute to existing open source projects. The team members were
-[Marco Brandt](https://github.com/CodeMarco05), [Daniel Schatz](https://github.com/xd1i0),
-[Lauritz Wiebusch](https://github.com/wielauritz), [Sören Panten](https://github.com/SPKonig). The
-repo can be found under [FileExplorer](https://github.com/CodeMarco05/FileExplorer).
-
-## ⚡ Performance
-
-This file explorer emphasizes extreme performance with benchmarks showing significant improvements
-over native solutions (tested on 170,000 paths):
-
-| Operation   | Fast File Explorer | Windows Explorer |
-| ----------- |:------------------:| :--------------: |
-| File search |       ~15ms        |   3min 45sec     |
-
-### Technical Implementation
-- **Multiple Search Algorithms**: Fast fuzzy search, ART (Adaptive Radix Tree)
-- **LRU Caching**: Intelligent caching for search results
-- **Rust Backend**: Memory-safe, zero-cost abstractions
-- **Modular Architecture**: Command-based system with feature flags
-
-## ⚙️ Configuration
-
-The application uses several configuration files:
-
-- `src-tauri/config/settings.json` - Application settings
-- `src-tauri/config/meta_data.json` - Metadata configuration  
-- `src-tauri/tauri.conf.json` - Tauri application configuration
-- `package.json` - Frontend dependencies and scripts
-
-## 🤝 Contributing
-
-Contributions are welcome! Before contributing, please read our
-[contributing guidelines](CONTRIBUTING.md).
-
-## 📝 License
-
-This project is licensed under the GNU General Public License v3.0 – see the LICENSE file for
-details.
-
-## 📬 Contact
-
-Have questions or feedback? Open an issue on our GitHub repository!
+Проект распространяется под лицензией **GPL-3.0**. Подробности — в файле [LICENSE](./LICENSE).

@@ -1,63 +1,40 @@
-# Error Structure Documentation
+# Структура ошибок IPC
 
-## Content
+## Коды ошибок (`ErrorCode`)
 
-- Error Code
-- Error Code Structure
-
----
-
-## Error Code
-
-| Error Code | Error Message         |
-|------------|-----------------------|
-| 401        | Unauthorized          |
-| 404        | NotFound              |
-| 405        | ResourceNotFound      |
-| 406        | NotImplementedForOS   |
-| 407        | NotImplemented        |
-| 408        | InvalidInput          |
-| 409        | ResourceAlreadyExists |
-| 500        | InternalError         |
+| Код | Название (`ErrorCode`) | Значение |
+|-----|------------------------|----------|
+| 401 | `Unauthorized` | Ошибка авторизации или нехватка прав |
+| 404 | `NotFound` | Сущность не найдена |
+| 405 | `ResourceNotFound` | Файл или каталог не существует |
+| 406 | `NotImplementedForOS` | Не поддерживается в текущей ОС |
+| 407 | `NotImplemented` | Функционал не реализован |
+| 408 | `InvalidInput` | Некорректные входные параметры |
+| 409 | `ResourceAlreadyExists` | Целевой файл или каталог уже существует |
+| 500 | `InternalError` | Внутренняя ошибка бэкенда / ОС |
 
 ---
 
+## Формат JSON-ответа при ошибке
 
-## Error Code Structure
-
-### Output Structure
+Все Tauri-команды возвращают `Result<T, String>`, где `Err(String)` сериализуется в JSON следующей структуры:
 
 ```json
 {
   "error_code": 401,
   "error_message": "Unauthorized",
-  "custom_message": "Custom Message"
+  "custom_message": "Подробное описание ошибки"
 }
 ```
 
-### Input Structure map_err
+### Пример формирования в Rust
 
-```
+```rust
 fs::create_dir_all(parent).map_err(|e| {
-    log_error!(format!("Failed to create parent directory: {}", e).as_str());
     Error::new(
         ErrorCode::InternalError,
-        format!(
-            "Failed to create parent directory '{}': {}",
-            parent.display(),
-            e
-        ),
+        format!("Не удалось создать родительский каталог '{}': {}", parent.display(), e),
     )
     .to_json()
 })?;
-```
-
-### Input Structure return Err
-
-```
-return Err(Error::new(
-    ErrorCode::InvalidInput,
-    "Destination path exists but is not a directory".to_string(),
-)
-.to_json());
 ```

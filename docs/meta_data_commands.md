@@ -1,48 +1,37 @@
-# `get_meta_data_as_json`
+# Команды метаданных системы (`meta_data_commands`)
 
-Error Structure as json can be found [here](./error_structure.md).
+> Формат ошибок описан в [error_structure.md](./error_structure.md).
 
-- All possible values which are given in the 
-  - `current_running_os` filed -> https://doc.rust-lang.org/std/env/consts/constant.OS.html
-  - `current_cpu_architecture` filed -> https://doc.rust-lang.org/std/env/consts/constant.ARCH.html
-  - `user_home_dir` field -> when there is a dir there is a path given but when no dir can be found
-    then it is empty so `""`
 ---
-## Parameters
-NONE
 
-## Returns
-- String - A JSON string representing the metadata. The structure is:
+## `get_meta_data_as_json`
 
-Every Size is given in bytes so it is universal.
+Возвращает JSON-строку с системными метаданными среды выполнения и списком томов:
+- `current_running_os` — идентификатор ОС (`windows`, `macos`, `linux`).
+- `current_cpu_architecture` — архитектура CPU (`x86_64`, `aarch64`).
+- `user_home_dir` — домашний каталог пользователя (или `""`, если не определён).
+- `all_volumes_with_information` — список томов (размер и свободное место указаны в байтах).
 
+### Пример ответа
 ```json
 {
-  "version": "test-version",
-  "abs_file_path_buf": "/var/folders/2w/pshnh3fn1xz05ws6n3kvmf4c0000gn/T/.tmpjJuuxg/meta_data.json",
-  "current_running_os": "macos",
-  "current_cpu_architecture": "",
+  "version": "0.2.25",
+  "current_running_os": "windows",
+  "current_cpu_architecture": "x86_64",
+  "user_home_dir": "C:\\Users\\Artem",
   "all_volumes_with_information": [
     {
-      "volume_name": "Macintosh HD",
-      "mount_point": "/",
-      "file_system": "apfs",
-      "size": 494384795648,
-      "available_space": 164522551999,
-      "is_removable": false,
-      "total_written_bytes": 38754762752,
-      "total_read_bytes": 53392805888
-    },
-    {
-      "volume_name": "Macintosh HD",
-      "mount_point": "/System/Volumes/Data",
-      "file_system": "apfs",
-      "size": 494384795648,
-      "available_space": 164522551999,
-      "is_removable": false,
-      "total_written_bytes": 38754762752,
-      "total_read_bytes": 53392805888
+      "volume_name": "Windows (C:)",
+      "mount_point": "C:\\",
+      "file_system": "NTFS",
+      "size": 512110190592,
+      "available_space": 198432112640,
+      "is_removable": false
     }
   ]
 }
 ```
+
+## `update_meta_data`
+
+Обновляет кэш системных метаданных (включая актуальный список томов).

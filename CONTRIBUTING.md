@@ -1,8 +1,14 @@
-# Contributing Guidelines
-Not much to be said here but please follow a few basic guidelines before making a PR:
-- Comment on an issue and gain approval before working on it so we can assign you, otherwise duplicate PRs will keep occuring - you may ping a maintainer (or conaticus) to gain approval
-- We might remove you from an issue if you have not worked on it or we have not heard from you when pinging you
-- Ensure you base the PR in the `dev` branch, not the `main` branch
-- Maintain the coding practises & style used in the current code base
+# Правила участия в разработке (Contributing)
 
-Thanks for reading the guidelines and happy contributing!
+Перед отправкой Pull Request соблюдайте несколько простых правил:
+- Перед началом работы над задачей оставьте комментарий в соответствующем Issue и согласуйте назначение, чтобы избежать дублирующих PR.
+- Поддерживайте стиль кода, принятый в проекте (для Rust — `cargo fmt` и `cargo clippy`, для фронтенда — JSDoc/TypeScript `npm run typecheck` и `npm test`).
+- Обязательно проверяйте локально:
+  - `cargo fmt --manifest-path src-tauri/Cargo.toml --check`
+  - `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`
+  - `cargo test --manifest-path src-tauri/Cargo.toml`
+  - `npm test -- --run`
+  - `npm run typecheck`
+- При добавлении новых Tauri-команд обязательно регистрируйте их в `src-tauri/src/main.rs` (`generate_handler![]`), добавляйте разрешения в `src-tauri/permissions/terminal.toml` и проверяйте контракт в `tests/codebase_audit.test.mjs`.
+
+Спасибо за вклад в развитие **Explr**!

@@ -1,53 +1,38 @@
+# Схема процесса поиска
+
+![Схема процесса поиска](./search_process_chart.png)
+
+```mermaid
 graph TD
-User[User enters search query] --> UI[UI sends query]
+User[Пользователь вводит запрос] --> UI[UI отправляет запрос]
 UI --> Engine[AutocompleteEngine]
 
-    subgraph "Search Process"
-        Engine --> Normalize[Normalize query]
-        Normalize --> LRU[LRU Cache]
+    subgraph "Процесс поиска"
+        Engine --> Normalize[Нормализация запроса]
+        Normalize --> LRU[LRU-кэш]
         
-        LRU -- "Cache Hit" --> Validate[Validate path exists]
-        Validate -- "Path exists" --> CachedResults[Return cached result]
-        CachedResults -- "Return" --> Results
-        Validate -- "Path doesn't exist" --> RemoveCache[Remove from cache]
+        LRU -- "Попадание в кэш" --> Validate[Проверка существования пути]
+        Validate -- "Путь существует" --> CachedResults[Вернуть из кэша]
+        CachedResults -- "Ответ" --> Results[Результаты]
+        Validate -- "Путь удалён" --> RemoveCache[Удалить из кэша]
         RemoveCache --> Radix
         
-        LRU -- "Cache Miss" --> Radix[Adaptive Radix Trie]
-        Radix --> EnoughCheck{Enough results?}
+        LRU -- "Промах кэша" --> Radix[Adaptive Radix Trie]
+        Radix --> EnoughCheck{Достаточно результатов?}
         
-        EnoughCheck -- "Yes" --> Ranking
-        EnoughCheck -- "No" --> Fuzzy[Fuzzy Search]
+        EnoughCheck -- "Да" --> Ranking
+        EnoughCheck -- "Нет" --> Fuzzy[Fuzzy-поиск]
         Fuzzy --> Ranking
         
-        subgraph "Context Factors"
-            CD[Current Directory] --> Ranking
-            FR[Frequency] --> Ranking
-            RR[Recency] --> Ranking
-            EW[Extensions] --> Ranking
-            EF[Exact File Matches] --> Ranking
+        subgraph "Контекстные факторы"
+            CD[Текущий каталог] --> Ranking
+            FR[Частота] --> Ranking
+            RR[Недавность] --> Ranking
+            EW[Расширения] --> Ranking
+            EF[Точные совпадения] --> Ranking
         end
         
-        Ranking[Context-Aware Ranker] --> CacheTop[Cache top result]
-        CacheTop --> RecordUsage[Record usage of top result]
-        RecordUsage --> LimitResults[Limit to max results]
+        Ranking[Контекстное ранжирование] --> CacheTop[Сохранить топ в кэш]
+        CacheTop --> Results
     end
-    
-    LimitResults --> Results[Return results]
-    Results --> UIDisplay[UI displays results]
-    
-    subgraph "Background Process"
-        FSW[File System Watcher] -- "File Changes" --> UQ[Update Queue]
-        UQ --> Engine
-        BII[Background Indexer] --> Engine
-    end
-    
-    classDef primary fill:#6495ED,stroke:#333,stroke-width:2px,color:white;
-    classDef secondary fill:#90EE90,stroke:#333,stroke-width:1px;
-    classDef tertiary fill:#FFB6C1,stroke:#333,stroke-width:1px;
-    classDef result fill:#FFA500,stroke:#333,stroke-width:2px;
-    
-    class Engine,Normalize primary;
-    class Radix,Fuzzy,LRU,Ranking secondary;
-    class CD,FR,RR,EW,BII,FSW,EF tertiary;
-    class Results,UIDisplay result;
-    style EF color:#000000
+```
