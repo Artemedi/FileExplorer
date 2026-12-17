@@ -547,37 +547,49 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
                                     }}
                                 />
 
-                                {/* User volume (for macOS/Windows user directory) */}
-                                {userVolume && (
+                                {/* Drives / Volumes */}
+                                {volumes.map((volume) => (
                                     <SidebarItem
-                                        icon="user"
-                                        name={`User (${userVolume.volume_name || 'User Disk'})`}
-                                        path={userVolume.mount_point}
-                                        isActive={currentView === 'explorer' && currentPath === userVolume.mount_point}
-                                        onClick={() => handleItemClick(userVolume.mount_point)}
-                                        info={`${(userVolume.available_space / 1024 / 1024 / 1024).toFixed(1)}GB free`}
-                                    />
-                                )}
+                                        key={volume.mount_point}
+                                        icon={volume.is_removable ? 'usb' : 'drive'}
+                                        name={volume.volume_name || volume.mount_point}
+                                        path={volume.mount_point}
+                                        isActive={currentView === 'explorer' && currentPath === volume.mount_point}
+                                        onClick={() => handleItemClick(volume.mount_point)}
+                                        info={`${(volume.available_space / 1024 / 1024 / 1024).toFixed(1)}GB free of ${(volume.size / 1024 / 1024 / 1024).toFixed(1)}GB`}
+                                        actions={volume.is_removable ? [
+                                            {
+                                                icon: 'eject',
+                                                tooltip: 'Safely eject',
+                                                onClick: async () => {
+                                                    const confirmEject = await showConfirm(`Are you sure you want to safely eject ${volume.volume_name}?`);
+                                                    if (!confirmEject) return;
 
-                                {/* User directories */}
-                                {userDirectories.map((dir) => {
-                                    const isProtectedDir = ['Desktop', 'Documents', 'Downloads'].includes(dir.name);
-                                    return (
-                                        <SidebarItem
-                                            key={dir.path}
-                                            icon={dir.icon}
-                                            name={dir.name}
-                                            path={dir.path}
-                                            isActive={currentView === 'explorer' && currentPath === dir.path}
-                                            onClick={() => handleItemClick(dir.path, dir.name)}
-                                            actions={isProtectedDir ? [{
-                                                icon: 'folder-open',
-                                                tooltip: `Browse to ${dir.name} folder`,
-                                                onClick: () => browseToProtectedFolder(dir.name, dir.path)
-                                            }] : []}
-                                        />
-                                    );
-                                })}
+                                                    try {
+                                                        await invoke('eject_volume', { mountPoint: volume.mount_point });
+                                                        showSuccess(`${volume.volume_name} has been safely ejected.`);
+                                                        if (ejectTimerRef.current) clearTimeout(ejectTimerRef.current);
+                                                        ejectTimerRef.current = setTimeout(() => {
+                                                            loadVolumes();
+                                                        }, 1000);
+                                                    } catch (error) {
+                                                        console.error('Failed to eject volume:', error);
+                                                        let errorMessage = error?.message || String(error);
+
+                                                        try {
+                                                            const parsedError = JSON.parse(errorMessage);
+                                                            errorMessage = parsedError.custom_message || parsedError.error_message || errorMessage;
+                                                        } catch (e) {
+                                                            // If not JSON, use as-is
+                                                        }
+
+                                                        showError(`Failed to eject ${volume.volume_name}: ${errorMessage}`);
+                                                    }
+                                                }
+                                            }
+                                        ] : []}
+                                    />
+                                ))}
                             </ul>
                         )}
                     </section>
@@ -614,66 +626,6 @@ const Sidebar = ({ onTerminalToggle, isTerminalOpen, currentView }) => {
                         )}
                     </section>
 
-                    {/* Drives/Volumes section */}
-                    <section className="sidebar-section">
-                        <div className="sidebar-section-header">
-                            <h3 className="sidebar-section-title">{t('nav.drives')}</h3>
-                            <button
-                                className="section-collapse-button"
-                                onClick={() => toggleSectionCollapse('drives')}
-                                aria-label={sectionCollapsed.drives ? 'Expand Drives' : 'Collapse Drives'}
-                            >
-                                <span className={`icon icon-chevron-${sectionCollapsed.drives ? 'up' : 'down'}`}></span>
-                            </button>
-                        </div>
-                        {!sectionCollapsed.drives && (
-                            <ul className="sidebar-list">
-                                {volumes.map((volume) => (
-                                    <SidebarItem
-                                        key={volume.mount_point}
-                                        icon={volume.is_removable ? 'usb' : 'drive'}
-                                        name={volume.volume_name || volume.mount_point}
-                                        path={volume.mount_point}
-                                        isActive={currentView === 'explorer' && currentPath === volume.mount_point}
-                                        onClick={() => handleItemClick(volume.mount_point)}
-                                        info={`${(volume.available_space / 1024 / 1024 / 1024).toFixed(1)}GB free of ${(volume.size / 1024 / 1024 / 1024).toFixed(1)}GB`}
-                                        actions={volume.is_removable ? [
-                                            {
-                                                icon: 'eject',
-                                                tooltip: 'Safely eject',
-                                                onClick: async () => {
-                                                    const confirmEject = await showConfirm(`Are you sure you want to safely eject ${volume.volume_name}?`);
-                                                    if (!confirmEject) return;
-
-                                                    try {
-                                                        await invoke('eject_volume', { mountPoint: volume.mount_point });
-                                                        showSuccess(`${volume.volume_name} has been safely ejected.`);
-                                                        if (ejectTimerRef.current) clearTimeout(ejectTimerRef.current);
-                                                        ejectTimerRef.current = setTimeout(() => {
-                                                            loadVolumes();
-                                                        }, 1000);
-                                                    } catch (error) {
-                                                        console.error('Failed to eject volume:', error);
-                                                        let errorMessage = error?.message || String(error);
-                                                        
-                                                        // Parse error message if it's JSON
-                                                        try {
-                                                            const parsedError = JSON.parse(errorMessage);
-                                                            errorMessage = parsedError.custom_message || parsedError.error_message || errorMessage;
-                                                        } catch (e) {
-                                                            // If not JSON, use as-is
-                                                        }
-                                                        
-                                                        showError(`Failed to eject ${volume.volume_name}: ${errorMessage}`);
-                                                    }
-                                                }
-                                            }
-                                        ] : []}
-                                    />
-                                ))}
-                            </ul>
-                        )}
-                    </section>
                     {/* Network section */}
                     <section className="sidebar-section">
                         <div className="sidebar-section-header">

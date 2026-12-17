@@ -77,6 +77,7 @@ fn all_commands() -> fn(Invoke) -> bool {
         // Autocomplete commands
         search_engine_commands::search,
         search_engine_commands::search_with_extension,
+        search_engine_commands::search_in_directory,
         search_engine_commands::add_paths_recursive,
         search_engine_commands::add_path,
         search_engine_commands::remove_path,

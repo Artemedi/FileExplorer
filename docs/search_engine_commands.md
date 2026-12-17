@@ -6,7 +6,8 @@
 
 ## Поиск и автодополнение
 
-- **`search(query: String)`** — поиск по индексу. Возвращает массив кортежей `[path, score]`, отсортированный по релевантности.
+- **`search_in_directory(directory: String, query: String, extensions: Option<Vec<String>>, includeHidden: Option<bool>, maxResults: Option<usize>)`** *(v0.2.26)* — прямой рекурсивный поиск строго внутри указанного локального каталога (через `WalkDir`), с жёсткой фильтрацией по точным расширениям (включая составные вроде `tar.gz`) и возвратом метаданных (`path`, `name`, `directory`, `is_dir`, `size_in_bytes`, `last_modified`, `extension`, `score`).
+- **`search(query: String)`** — поиск по глобальному индексу. Возвращает массив кортежей `[path, score]`, отсортированный по релевантности.
 - **`search_with_extension(query: String, extensions: Vec<String>)`** — поиск с фильтром по расширениям (например `["rs", "jsx"]`).
 - **`get_suggestions(query: String)`** — быстрые подсказки автодополнения.
 - **`set_search_current_directory(path: String)`** — задаёт текущий каталог для контекстного буста ранжирования.

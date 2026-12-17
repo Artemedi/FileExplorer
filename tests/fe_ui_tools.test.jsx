@@ -455,7 +455,7 @@ describe('Wave 4 UI & Tools Regression Tests (TP-FE-UI-09..12)', () => {
                 if (cmd === 'get_system_info') {
                     return Promise.resolve({ user_home_dir: 'C:\\Users\\Alice' });
                 }
-                if (cmd === 'search') {
+                if (cmd === 'search' || cmd === 'search_in_directory') {
                     return Promise.resolve([
                         ['c:\\users\\alice\\README', 0.9],
                         ['C:\\Users\\Alice\\docs\\', 0.8],

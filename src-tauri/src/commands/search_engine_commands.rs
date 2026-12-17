@@ -1,6 +1,8 @@
-use std::path::PathBuf;
+use serde::Serialize;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use tauri::State;
+use walkdir::WalkDir;
 
 use crate::state::searchengine_data::{
     IndexingProgress, SearchEngineInfo, SearchEngineState, SearchEngineStatus,
@@ -975,5 +977,242 @@ pub fn get_suggestions_impl(
             log_error!("Search failed for suggestions: {}", e);
             Err(format!("Search failed: {e}"))
         }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectorySearchEntry {
+    pub path: String,
+    pub name: String,
+    pub directory: String,
+    pub is_dir: bool,
+    pub size_in_bytes: u64,
+    pub last_modified: String,
+    pub extension: Option<String>,
+    pub score: f32,
+}
+
+fn normalize_ext_filter(raw: &str) -> Option<String> {
+    let cleaned = raw
+        .trim()
+        .trim_start_matches('*')
+        .trim_start_matches('.')
+        .to_lowercase();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn matches_exact_extensions(file_name_lower: &str, exts: &[String]) -> bool {
+    if exts.is_empty() {
+        return true;
+    }
+    exts.iter().any(|ext| {
+        let suffix = format!(".{ext}");
+        file_name_lower.len() > suffix.len() && file_name_lower.ends_with(&suffix)
+    })
+}
+
+fn format_system_time_iso(time: std::time::SystemTime) -> String {
+    let dt: chrono::DateTime<chrono::Local> = time.into();
+    dt.format("%Y-%m-%d %H:%M:%S").to_string()
+}
+
+pub fn search_in_directory_impl(
+    directory: String,
+    query: String,
+    extensions: Option<Vec<String>>,
+    include_hidden: bool,
+    max_results: usize,
+) -> Result<Vec<DirectorySearchEntry>, String> {
+    let root = Path::new(&directory);
+    if !root.exists() || !root.is_dir() {
+        return Err(format!("Directory does not exist: {directory}"));
+    }
+
+    let trimmed_query = query.trim();
+    let mut normalized_exts: Vec<String> = extensions
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|e| normalize_ext_filter(&e))
+        .collect();
+
+    // If user typed "*.ext" or ".ext" in query and didn't provide explicit extensions,
+    // treat it as an exact extension filter.
+    let mut effective_query = trimmed_query.to_lowercase();
+    if normalized_exts.is_empty()
+        && (effective_query.starts_with("*.")
+            || (effective_query.starts_with('.') && !effective_query[1..].contains('.')))
+    {
+        if let Some(ext) = normalize_ext_filter(&effective_query) {
+            normalized_exts.push(ext);
+            effective_query.clear();
+        }
+    }
+
+    if effective_query.is_empty() && normalized_exts.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let limit = max_results.clamp(1, 5000);
+    let mut matches: Vec<DirectorySearchEntry> = Vec::new();
+
+    for entry_res in WalkDir::new(root).min_depth(1).into_iter() {
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+
+        let path = entry.path();
+        let name = match path.file_name().and_then(|n| n.to_str()) {
+            Some(n) => n.to_string(),
+            None => continue,
+        };
+
+        if !include_hidden && name.starts_with('.') {
+            continue;
+        }
+
+        let is_dir = entry.file_type().is_dir();
+        let name_lower = name.to_lowercase();
+
+        // When extension filters are active, only match files with those exact extensions.
+        if !normalized_exts.is_empty()
+            && (is_dir || !matches_exact_extensions(&name_lower, &normalized_exts))
+        {
+            continue;
+        }
+
+        let score = if effective_query.is_empty() {
+            1.0_f32
+        } else if name_lower == effective_query {
+            100.0_f32
+        } else if name_lower.starts_with(&effective_query) {
+            80.0_f32
+        } else if name_lower.contains(&effective_query) {
+            60.0_f32
+        } else {
+            let rel_lower = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(|p| p.to_str())
+                .unwrap_or("")
+                .to_lowercase();
+            if rel_lower.contains(&effective_query) {
+                35.0_f32
+            } else {
+                continue;
+            }
+        };
+
+        let meta = entry.metadata().ok();
+        let size_in_bytes = if is_dir {
+            0
+        } else {
+            meta.as_ref().map(|m| m.len()).unwrap_or(0)
+        };
+        let last_modified = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .map(format_system_time_iso)
+            .unwrap_or_default();
+
+        let extension = if is_dir {
+            None
+        } else {
+            path.extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_lowercase())
+        };
+
+        let parent_dir = path
+            .parent()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_else(|| directory.clone());
+
+        matches.push(DirectorySearchEntry {
+            path: path.to_string_lossy().to_string(),
+            name,
+            directory: parent_dir,
+            is_dir,
+            size_in_bytes,
+            last_modified,
+            extension,
+            score,
+        });
+
+        if matches.len() >= limit * 4 {
+            break;
+        }
+    }
+
+    matches.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    matches.truncate(limit);
+    Ok(matches)
+}
+
+#[tauri::command]
+pub async fn search_in_directory(
+    directory: String,
+    query: String,
+    extensions: Option<Vec<String>>,
+    include_hidden: Option<bool>,
+    max_results: Option<usize>,
+) -> Result<Vec<DirectorySearchEntry>, String> {
+    let include_hidden = include_hidden.unwrap_or(false);
+    let max_results = max_results.unwrap_or(500);
+    tokio::task::spawn_blocking(move || {
+        search_in_directory_impl(directory, query, extensions, include_hidden, max_results)
+    })
+    .await
+    .map_err(|e| format!("Directory search task failed: {e}"))?
+}
+
+#[cfg(test)]
+mod directory_search_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn test_search_in_directory_scoped_and_exact_extension() {
+        let dir = TempDir::new().unwrap();
+        let sub = dir.path().join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(dir.path().join("report.sql"), "SELECT 1;").unwrap();
+        std::fs::write(dir.path().join("report.sql.bak"), "backup").unwrap();
+        std::fs::write(sub.join("query.sql"), "SELECT 2;").unwrap();
+        std::fs::write(sub.join("notes.txt"), "hello").unwrap();
+
+        let only_sql = search_in_directory_impl(
+            dir.path().to_string_lossy().to_string(),
+            "".to_string(),
+            Some(vec!["sql".to_string()]),
+            false,
+            100,
+        )
+        .unwrap();
+        let names: Vec<String> = only_sql.iter().map(|e| e.name.clone()).collect();
+        assert_eq!(names.len(), 2);
+        assert!(names.contains(&"report.sql".to_string()));
+        assert!(names.contains(&"query.sql".to_string()));
+        assert!(!names.contains(&"report.sql.bak".to_string()));
+
+        let by_query = search_in_directory_impl(
+            sub.to_string_lossy().to_string(),
+            "query".to_string(),
+            None,
+            false,
+            100,
+        )
+        .unwrap();
+        assert_eq!(by_query.len(), 1);
+        assert_eq!(by_query[0].name, "query.sql");
     }
 }

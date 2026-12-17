@@ -1,17 +1,24 @@
 import { formatDate, getFileType } from './formatters';
 
+export const MODIFIED_DATE_PARTS = ['year', 'month', 'day', 'time'];
+
 export const MODIFIED_DATE_MODES = [
     'default',
     'year',
     'month',
+    'day',
     'time',
     'year-month',
+    'year-month-day',
     'year-month-time',
+    'year-month-day-time',
 ];
 
 export const GROUP_BY_MODES = ['none', 'type', 'modified'];
 
 const MAX_LIST_GROUPS = 60;
+
+const DEFAULT_PARTS = { year: true, month: true, day: true, time: false };
 
 function parseValidDate(rawDate) {
     if (!rawDate) return null;
@@ -25,38 +32,160 @@ function pad2(n) {
 }
 
 /**
- * Formats a modified timestamp according to the selected column display mode.
+ * Parses any modifiedDateMode representation (canonical 'y,m,d,t', legacy preset,
+ * or boolean parts object) into { year, month, day, time }.
+ */
+export function parseModifiedDateParts(mode = 'default') {
+    if (mode && typeof mode === 'object') {
+        const parts = {
+            year: Boolean(mode.year),
+            month: Boolean(mode.month),
+            day: Boolean(mode.day),
+            time: Boolean(mode.time),
+        };
+        if (!parts.year && !parts.month && !parts.day && !parts.time) {
+            return { ...DEFAULT_PARTS };
+        }
+        return parts;
+    }
+
+    const raw = String(mode || 'default').trim().toLowerCase();
+    if (!raw || raw === 'default' || raw === 'year-month-day') {
+        return { ...DEFAULT_PARTS };
+    }
+
+    switch (raw) {
+        case 'year':
+            return { year: true, month: false, day: false, time: false };
+        case 'month':
+            return { year: false, month: true, day: false, time: false };
+        case 'day':
+            return { year: false, month: false, day: true, time: false };
+        case 'time':
+            return { year: false, month: false, day: false, time: true };
+        case 'year-month':
+            return { year: true, month: true, day: false, time: false };
+        case 'year-month-time':
+            return { year: true, month: true, day: false, time: true };
+        case 'year-month-day-time':
+            return { year: true, month: true, day: true, time: true };
+        default:
+            break;
+    }
+
+    const tokens = new Set(raw.split(/[,\s+]+/).filter(Boolean));
+    const parts = {
+        year: tokens.has('y') || tokens.has('year'),
+        month: tokens.has('m') || tokens.has('month'),
+        day: tokens.has('d') || tokens.has('day'),
+        time: tokens.has('t') || tokens.has('time'),
+    };
+    if (!parts.year && !parts.month && !parts.day && !parts.time) {
+        return { ...DEFAULT_PARTS };
+    }
+    return parts;
+}
+
+/**
+ * Serializes { year, month, day, time } into a compact canonical string.
+ * Returns 'default' for the default (year + month + day) selection.
+ */
+export function serializeModifiedDateParts(parts) {
+    const p = parseModifiedDateParts(parts);
+    if (p.year && p.month && p.day && !p.time) {
+        return 'default';
+    }
+    const list = [];
+    if (p.year) list.push('y');
+    if (p.month) list.push('m');
+    if (p.day) list.push('d');
+    if (p.time) list.push('t');
+    return list.join(',');
+}
+
+/**
+ * Toggles one of the 4 parts ('year' | 'month' | 'day' | 'time').
+ * Prevents unchecking the last remaining enabled part.
+ */
+export function toggleModifiedDatePart(mode, part) {
+    const p = parseModifiedDateParts(mode);
+    if (!(part in p)) return serializeModifiedDateParts(p);
+    const next = { ...p, [part]: !p[part] };
+    if (!next.year && !next.month && !next.day && !next.time) {
+        return serializeModifiedDateParts(p);
+    }
+    return serializeModifiedDateParts(next);
+}
+
+/**
+ * Compact single-line badge label for the Modified column header (empty for default).
+ */
+export function getModifiedBadgeLabel(mode, lang = 'en') {
+    const canonical = serializeModifiedDateParts(mode);
+    if (canonical === 'default') return '';
+    const p = parseModifiedDateParts(canonical);
+    const isRu = String(lang || '').toLowerCase().startsWith('ru');
+    const tokens = [];
+    if (p.year) tokens.push(isRu ? 'Г' : 'Y');
+    if (p.month) tokens.push(isRu ? 'М' : 'M');
+    if (p.day) tokens.push(isRu ? 'Д' : 'D');
+    if (p.time) tokens.push(isRu ? 'В' : 'T');
+    return tokens.join('·');
+}
+
+/**
+ * Human-readable date mode description for DetailsPanel headings and notices.
+ */
+export function getModifiedModeDisplayName(mode, t) {
+    const p = parseModifiedDateParts(mode);
+    const labels = [];
+    if (p.year) labels.push(t ? t('columns.partYear', 'Year') : 'Year');
+    if (p.month) labels.push(t ? t('columns.partMonth', 'Month') : 'Month');
+    if (p.day) labels.push(t ? t('columns.partDay', 'Day') : 'Day');
+    if (p.time) labels.push(t ? t('columns.partTime', 'Time') : 'Time');
+    return labels.join(' + ');
+}
+
+/**
+ * Formats a modified timestamp according to the selected 4-part display mode.
  */
 export function formatModifiedByMode(rawDate, mode = 'default') {
-    if (!mode || mode === 'default') {
+    const canonical = serializeModifiedDateParts(mode);
+    if (canonical === 'default') {
         return formatDate(rawDate, false);
     }
+
     const d = parseValidDate(rawDate);
     if (!d) return 'Unknown';
 
-    const year = d.getFullYear();
-    const month = pad2(d.getMonth() + 1);
+    const p = parseModifiedDateParts(canonical);
+    const year = String(d.getFullYear());
+    const monthNum = pad2(d.getMonth() + 1);
+    const dayNum = pad2(d.getDate());
     const hours = pad2(d.getHours());
     const mins = pad2(d.getMinutes());
 
-    switch (mode) {
-        case 'year':
-            return String(year);
-        case 'month':
-            try {
-                return d.toLocaleString(undefined, { month: 'long' });
-            } catch {
-                return month;
-            }
-        case 'time':
-            return `${hours}:${mins}`;
-        case 'year-month':
-            return `${year}-${month}`;
-        case 'year-month-time':
-            return `${year}-${month} ${hours}:${mins}`;
-        default:
-            return formatDate(rawDate, false);
+    // Single-part special case for month: readable month name
+    if (!p.year && p.month && !p.day && !p.time) {
+        try {
+            return d.toLocaleString(undefined, { month: 'long' });
+        } catch {
+            return monthNum;
+        }
     }
+
+    const dateParts = [];
+    if (p.year) dateParts.push(year);
+    if (p.month) dateParts.push(monthNum);
+    if (p.day) dateParts.push(dayNum);
+
+    const dateStr = dateParts.join('-');
+    const timeStr = p.time ? `${hours}:${mins}` : '';
+
+    if (dateStr && timeStr) return `${dateStr} ${timeStr}`;
+    if (dateStr) return dateStr;
+    if (timeStr) return timeStr;
+    return formatDate(rawDate, false);
 }
 
 function buildGroups(items, getKey) {
@@ -76,8 +205,33 @@ function buildGroups(items, getKey) {
 }
 
 /**
+ * Returns the next coarser mode when rolling up high-cardinality date buckets,
+ * or null if already at the coarsest granularity.
+ */
+function nextCoarserDateMode(mode) {
+    const p = parseModifiedDateParts(mode);
+    if (p.time) {
+        const withoutTime = { ...p, time: false };
+        if (withoutTime.year || withoutTime.month || withoutTime.day) {
+            return serializeModifiedDateParts(withoutTime);
+        }
+        return 'y,m';
+    }
+    if (p.day) {
+        if (p.year && p.month) return 'y,m';
+        if (p.year) return 'y';
+        if (p.month) return 'm';
+        return 'y,m';
+    }
+    if (p.month && p.year) {
+        return 'y';
+    }
+    return null;
+}
+
+/**
  * Groups sorted items by 'type' or 'modified' (with automatic rollup if fine-grained
- * time modes produce too many groups).
+ * time/day modes produce too many groups).
  * Returns null when groupBy === 'none'.
  */
 export function groupFileItems(items, groupBy = 'none', modifiedDateMode = 'default') {
@@ -99,19 +253,22 @@ export function groupFileItems(items, groupBy = 'none', modifiedDateMode = 'defa
     }
 
     if (groupBy === 'modified') {
-        const effectiveInitialMode = modifiedDateMode === 'default' ? 'year-month' : modifiedDateMode;
+        let activeMode = serializeModifiedDateParts(modifiedDateMode);
+        if (activeMode === 'default') {
+            activeMode = 'y,m';
+        }
         let groups = buildGroups(items, (item) =>
-            formatModifiedByMode(item.last_modified ?? item.modified, effectiveInitialMode)
+            formatModifiedByMode(item.last_modified ?? item.modified, activeMode)
         );
         let rolledUpFrom = null;
 
-        if (
-            groups.length > MAX_LIST_GROUPS &&
-            (effectiveInitialMode === 'year-month-time' || effectiveInitialMode === 'time')
-        ) {
-            rolledUpFrom = effectiveInitialMode;
+        while (groups.length > MAX_LIST_GROUPS) {
+            const coarser = nextCoarserDateMode(activeMode);
+            if (!coarser || coarser === activeMode) break;
+            if (!rolledUpFrom) rolledUpFrom = activeMode;
+            activeMode = coarser;
             groups = buildGroups(items, (item) =>
-                formatModifiedByMode(item.last_modified ?? item.modified, 'year-month')
+                formatModifiedByMode(item.last_modified ?? item.modified, activeMode)
             );
         }
 
@@ -123,7 +280,7 @@ export function groupFileItems(items, groupBy = 'none', modifiedDateMode = 'defa
 
 /**
  * Computes bounded directory breakdown by type and by modified date.
- * Automatically rolls up high-cardinality date modes (e.g. year-month-time / time)
+ * Automatically rolls up high-cardinality date modes (e.g. time / day)
  * to year-month -> year when unique buckets exceed maxBuckets.
  */
 export function computeDirectoryBreakdown(dirData, modifiedDateMode = 'default', maxBuckets = 10) {
@@ -156,7 +313,8 @@ export function computeDirectoryBreakdown(dirData, modifiedDateMode = 'default',
     const otherTypesCount = remainingTypes.reduce((sum, entry) => sum + entry.count, 0);
 
     // Date breakdown with cardinality protection
-    const requestedGranularity = modifiedDateMode === 'default' ? 'year' : modifiedDateMode;
+    const canonicalRequested = serializeModifiedDateParts(modifiedDateMode);
+    const requestedGranularity = canonicalRequested === 'default' ? 'y' : canonicalRequested;
     const countByMode = (mode) => {
         const counts = new Map();
         for (const item of allItems) {
@@ -171,18 +329,11 @@ export function computeDirectoryBreakdown(dirData, modifiedDateMode = 'default',
     const originalUniqueCount = dateMap.size;
     let rolledUpFrom = null;
 
-    if (
-        dateMap.size > maxBuckets &&
-        (activeDateMode === 'year-month-time' || activeDateMode === 'time')
-    ) {
-        rolledUpFrom = activeDateMode;
-        activeDateMode = 'year-month';
-        dateMap = countByMode(activeDateMode);
-    }
-
-    if (dateMap.size > maxBuckets && activeDateMode === 'year-month') {
+    while (dateMap.size > maxBuckets) {
+        const coarser = nextCoarserDateMode(activeDateMode);
+        if (!coarser || coarser === activeDateMode) break;
         if (!rolledUpFrom) rolledUpFrom = activeDateMode;
-        activeDateMode = 'year';
+        activeDateMode = coarser;
         dateMap = countByMode(activeDateMode);
     }
 

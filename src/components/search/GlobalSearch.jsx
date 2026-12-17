@@ -3,6 +3,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { getDirectoryPath, getFileName } from '../../utils/pathUtils';
+import { formatFileSize } from '../../utils/formatters';
+import { useTranslation } from '../../i18n';
 import { showError, showSuccess, showWarning, showConfirm } from '../../utils/NotificationSystem';
 import SearchBar from '../search/SearchBar';
 import EmptyState from '../explorer/EmptyState';
@@ -25,13 +27,37 @@ const isInCurrentDirectory = (itemPath, currentDir) => {
     return normItem === normDir || normItem.startsWith(normDir + '/');
 };
 
+const normalizeExtensionList = (selectedList, rawInput) => {
+    const fromInput = String(rawInput || '')
+        .split(/[\s,;]+/)
+        .map((s) => s.trim().replace(/^\*+/, '').replace(/^\.+/, '').toLowerCase())
+        .filter(Boolean);
+    const fromSelected = (Array.isArray(selectedList) ? selectedList : [])
+        .map((s) => String(s || '').trim().replace(/^\*+/, '').replace(/^\.+/, '').toLowerCase())
+        .filter(Boolean);
+    return Array.from(new Set([...fromSelected, ...fromInput]));
+};
+
+const matchesExactExtensions = (fileName, exts) => {
+    if (!exts || exts.length === 0) return true;
+    const lower = String(fileName || '').toLowerCase();
+    return exts.some((ext) => {
+        const suffix = `.${ext}`;
+        return lower.length > suffix.length && lower.endsWith(suffix);
+    });
+};
+
 const GlobalSearch = ({ isOpen, onClose }) => {
+    const { t } = useTranslation();
     const [query, setQuery] = useState('');
     const [rawResults, setRawResults] = useState([]);
     const [results, setResults] = useState([]);
     const [isSearching, setIsSearching] = useState(false);
     const [searchEngineInfo, setSearchEngineInfo] = useState(null);
     const [selectedExtensions, setSelectedExtensions] = useState([]);
+    const [customExtensionsInput, setCustomExtensionsInput] = useState('');
+    const [searchScope, setSearchScope] = useState('current'); // 'current' | 'global'
+    const [sortDirection, setSortDirection] = useState('desc'); // 'asc' | 'desc'
     const [isIndexing, setIsIndexing] = useState(false);
     const [indexingProgress, setIndexingProgress] = useState({
         files_indexed: 0,
@@ -149,8 +175,21 @@ const GlobalSearch = ({ isOpen, onClose }) => {
     }, [currentPath]);
 
     // Re-filter and re-sort raw results when filter/sort criteria change
+    const effectiveExtensions = normalizeExtensionList(selectedExtensions, customExtensionsInput);
+    const canSearchCurrentDir = Boolean(
+        currentDirectory && !currentDirectory.startsWith('sftp:')
+    );
+
     useEffect(() => {
         let filtered = rawResults;
+        if (searchScope === 'current' && currentDirectory) {
+            filtered = filtered.filter((result) => isInCurrentDirectory(result.path, currentDirectory));
+        }
+        if (effectiveExtensions.length > 0) {
+            filtered = filtered.filter(
+                (result) => !result.isDirectory && matchesExactExtensions(result.name, effectiveExtensions)
+            );
+        }
         if (showDirectoriesOnly) {
             filtered = filtered.filter(result => result.isDirectory);
         }
@@ -158,16 +197,16 @@ const GlobalSearch = ({ isOpen, onClose }) => {
             filtered = filtered.filter(result => !result.name.startsWith('.'));
         }
         setResults(sortResults(filtered));
-    }, [rawResults, sortBy, showDirectoriesOnly, showHiddenFiles]);
+    }, [rawResults, sortBy, sortDirection, showDirectoriesOnly, showHiddenFiles, searchScope, currentDirectory, selectedExtensions, customExtensionsInput]);
 
-    // Clear results when query is empty (don't auto-search on typing)
+    // Clear results when query and extension filter are both empty
     useEffect(() => {
-        if (!query.trim()) {
+        if (!query.trim() && effectiveExtensions.length === 0) {
             setRawResults([]);
             setResults([]);
             setHasSearched(false);
         }
-    }, [query]);
+    }, [query, selectedExtensions, customExtensionsInput]);
 
     // Debounced autocompletion - load suggestions as user types
     useEffect(() => {
@@ -565,31 +604,42 @@ const GlobalSearch = ({ isOpen, onClose }) => {
 
     // Perform search using the real API
     const performSearch = async (isAutomatic = false) => {
-        if (!query.trim()) {
+        const trimmedQuery = query.trim();
+        const activeExts = normalizeExtensionList(selectedExtensions, customExtensionsInput);
+
+        if (!trimmedQuery && activeExts.length === 0) {
             setResults([]);
             return;
         }
 
-        // Check if search engine is ready based on documented status
-        if (!searchEngineInfo || searchEngineInfo.status === 'Indexing' || searchEngineInfo.status === '"Indexing"') {
-            console.log('Search blocked - search engine not ready or indexing in progress');
-            return;
-        }
+        const useDirectDirSearch = searchScope === 'current' && canSearchCurrentDir;
 
-        // Check if there are indexed files to search
-        if (!searchEngineInfo.stats?.trie_size || searchEngineInfo.stats.trie_size === 0) {
-            console.log('Search blocked - no files indexed yet');
-            setResults([]);
-            const targetFolder = (currentDirectory && !currentDirectory.startsWith('sftp:') && !currentDirectory.startsWith('\\\\'))
-                ? currentDirectory
-                : systemInfo?.user_home_dir;
-            if (targetFolder && !isIndexing) {
-                showWarning('Search index is empty. Indexing files now — please retry in a moment.');
-                startAutoIndexing([{ mount_point: targetFolder }]);
-            } else {
-                showWarning('Search index is empty. Please index a folder or drive first.');
+        if (!useDirectDirSearch) {
+            if (!trimmedQuery) {
+                setResults([]);
+                return;
             }
-            return;
+            // Check if search engine is ready based on documented status
+            if (!searchEngineInfo || searchEngineInfo.status === 'Indexing' || searchEngineInfo.status === '"Indexing"') {
+                console.log('Search blocked - search engine not ready or indexing in progress');
+                return;
+            }
+
+            // Check if there are indexed files to search
+            if (!searchEngineInfo.stats?.trie_size || searchEngineInfo.stats.trie_size === 0) {
+                console.log('Search blocked - no files indexed yet');
+                setResults([]);
+                const targetFolder = (currentDirectory && !currentDirectory.startsWith('sftp:') && !currentDirectory.startsWith('\\\\'))
+                    ? currentDirectory
+                    : systemInfo?.user_home_dir;
+                if (targetFolder && !isIndexing) {
+                    showWarning('Search index is empty. Indexing files now — please retry in a moment.');
+                    startAutoIndexing([{ mount_point: targetFolder }]);
+                } else {
+                    showWarning('Search index is empty. Please index a folder or drive first.');
+                }
+                return;
+            }
         }
 
         // Store current focus state for automatic searches
@@ -604,33 +654,40 @@ const GlobalSearch = ({ isOpen, onClose }) => {
             const searchStartTime = performance.now();
             let searchResults;
 
-            // Use extension filtering if extensions are selected
-            if (selectedExtensions.length > 0) {
-                console.log(`Searching with extensions: ${selectedExtensions.join(', ')}`);
+            if (useDirectDirSearch) {
+                searchResults = await invoke('search_in_directory', {
+                    directory: currentDirectory,
+                    query: trimmedQuery,
+                    extensions: activeExts.length > 0 ? activeExts : null,
+                    includeHidden: showHiddenFiles,
+                    maxResults: 500,
+                });
+            } else if (activeExts.length > 0) {
+                console.log(`Searching with extensions: ${activeExts.join(', ')}`);
                 searchResults = await invoke('search_with_extension', {
-                    query: query.trim(),
-                    extensions: selectedExtensions
+                    query: trimmedQuery,
+                    extensions: activeExts
                 });
             } else {
                 // Use basic search
-                console.log(`Performing basic search for: "${query.trim()}"`);
+                console.log(`Performing basic search for: "${trimmedQuery}"`);
                 searchResults = await invoke('search', {
-                    query: query.trim()
+                    query: trimmedQuery
                 });
             }
 
             const searchEndTime = performance.now();
             const searchTime = searchEndTime - searchStartTime;
             
-            console.log(`Search completed in ${searchTime.toFixed(2)}ms with ${searchResults.length} results`);
+            console.log(`Search completed in ${searchTime.toFixed(2)}ms with ${(searchResults || []).length} results`);
 
             // Convert API results to our format and store raw results for reactive filtering
-            const formattedResults = searchResults.map((entry) => {
+            const formattedResults = (Array.isArray(searchResults) ? searchResults : []).map((entry) => {
                 const isTuple = Array.isArray(entry);
                 const path = isTuple ? entry[0] : entry.path;
-                const score = isTuple ? entry[1] : entry.score;
-                const fileName = getFileName(path) || path;
-                const directory = getDirectoryPath(path) || '/';
+                const score = isTuple ? entry[1] : (entry.score ?? 1);
+                const fileName = isTuple ? (getFileName(path) || path) : (entry.name || getFileName(path) || path);
+                const directory = isTuple ? (getDirectoryPath(path) || '/') : (entry.directory || getDirectoryPath(path) || '/');
                 const isDirectory = isTuple
                     ? (path.endsWith('/') || path.endsWith('\\'))
                     : Boolean(entry.isDirectory ?? entry.is_dir ?? (path.endsWith('/') || path.endsWith('\\')));
@@ -641,22 +698,25 @@ const GlobalSearch = ({ isOpen, onClose }) => {
                     directory,
                     score,
                     isDirectory,
-                    extension: isDirectory || !fileName.includes('.') ? null : fileName.split('.').pop()?.toLowerCase()
+                    size_in_bytes: isTuple ? null : (entry.size_in_bytes ?? null),
+                    last_modified: isTuple ? '' : (entry.last_modified || ''),
+                    extension: isDirectory || !fileName.includes('.') ? null : (entry.extension || fileName.split('.').pop()?.toLowerCase())
                 };
             });
 
             setRawResults(formattedResults);
             
             // Update recent searches (keep last 10) - only for queries with 3+ characters
-            if (query.trim().length >= 3) {
+            if (trimmedQuery.length >= 3) {
                 setRecentSearches(prev => {
-                    const updated = [query.trim(), ...prev.filter(q => q !== query.trim())];
+                    const updated = [trimmedQuery, ...prev.filter(q => q !== trimmedQuery)];
                     return updated.slice(0, 10);
                 });
             }
 
-            // Update search engine stats after successful search
-            await loadSearchEngineInfo();
+            if (!useDirectDirSearch) {
+                await loadSearchEngineInfo();
+            }
 
         } catch (error) {
             console.error('Search failed:', error);
@@ -765,24 +825,46 @@ const GlobalSearch = ({ isOpen, onClose }) => {
         }, 100);
     };
 
-    // Sort results based on selected criteria
-    const sortResults = (results) => {
-        return [...results].sort((a, b) => {
+    // Sort results based on selected criteria and direction
+    const sortResults = (items) => {
+        const dir = sortDirection === 'asc' ? 1 : -1;
+        return [...items].sort((a, b) => {
+            let cmp = 0;
             switch (sortBy) {
                 case 'name':
-                    return a.name.localeCompare(b.name);
+                    cmp = a.name.localeCompare(b.name);
+                    break;
                 case 'path':
-                    return a.path.localeCompare(b.path);
+                    cmp = a.path.localeCompare(b.path);
+                    break;
                 case 'extension':
-                    if (!a.extension && !b.extension) return 0;
-                    if (!a.extension) return 1;
-                    if (!b.extension) return -1;
-                    return a.extension.localeCompare(b.extension);
+                    if (!a.extension && !b.extension) cmp = 0;
+                    else if (!a.extension) cmp = 1;
+                    else if (!b.extension) cmp = -1;
+                    else cmp = a.extension.localeCompare(b.extension);
+                    break;
+                case 'size':
+                    cmp = (Number(a.size_in_bytes) || 0) - (Number(b.size_in_bytes) || 0);
+                    break;
+                case 'date':
+                    cmp = String(a.last_modified || '').localeCompare(String(b.last_modified || ''));
+                    break;
                 case 'relevance':
                 default:
-                    return b.score - a.score; // Higher score first
+                    cmp = (a.score || 0) - (b.score || 0);
+                    break;
             }
+            return cmp * dir;
         });
+    };
+
+    const handleSortByChange = (nextSort) => {
+        setSortBy(nextSort);
+        if (nextSort === 'relevance' || nextSort === 'size' || nextSort === 'date') {
+            setSortDirection('desc');
+        } else {
+            setSortDirection('asc');
+        }
     };
 
     // Handle extension selection
@@ -1226,6 +1308,91 @@ const GlobalSearch = ({ isOpen, onClose }) => {
                             </button>
                         </div>
                     </div>
+
+                    {/* Quick Scope, Extension & Sort Toolbar */}
+                    <div className="search-quick-toolbar">
+                        <div className="search-scope-group" role="group" aria-label="Search scope">
+                            <button
+                                type="button"
+                                className={`search-scope-btn ${searchScope === 'current' ? 'active' : ''}`}
+                                disabled={!canSearchCurrentDir}
+                                title={currentDirectory || t('search.currentDir', 'Current folder')}
+                                onClick={() => setSearchScope('current')}
+                            >
+                                {t('search.scopeCurrent', 'Current folder')}
+                            </button>
+                            <button
+                                type="button"
+                                className={`search-scope-btn ${searchScope === 'global' ? 'active' : ''}`}
+                                onClick={() => setSearchScope('global')}
+                            >
+                                {t('search.scopeGlobal', 'Everywhere (Index)')}
+                            </button>
+                        </div>
+
+                        <div className="search-ext-input-wrap">
+                            <input
+                                type="text"
+                                className="search-ext-input"
+                                value={customExtensionsInput}
+                                onChange={(e) => setCustomExtensionsInput(e.target.value)}
+                                placeholder={t('search.extPlaceholder', 'Ext: sql, log...')}
+                                aria-label={t('search.extLabel', 'Filter by exact extension')}
+                                title={t('search.extTitle', 'Exact extensions separated by comma (e.g. sql, log, tar.gz)')}
+                            />
+                            {customExtensionsInput && (
+                                <button
+                                    type="button"
+                                    className="search-ext-clear"
+                                    onClick={() => setCustomExtensionsInput('')}
+                                    aria-label="Clear extension filter"
+                                >
+                                    ×
+                                </button>
+                            )}
+                        </div>
+
+                        <div className="search-sort-inline">
+                            <select
+                                className="search-sort-select"
+                                value={sortBy}
+                                onChange={(e) => handleSortByChange(e.target.value)}
+                                aria-label={t('search.sortBy', 'Sort by')}
+                            >
+                                <option value="relevance">{t('search.sortRelevance', 'Relevance')}</option>
+                                <option value="name">{t('search.sortName', 'Name')}</option>
+                                <option value="path">{t('search.sortPath', 'Path')}</option>
+                                <option value="extension">{t('search.sortExtension', 'Extension')}</option>
+                                <option value="size">{t('search.sortSize', 'Size')}</option>
+                                <option value="date">{t('search.sortDate', 'Modified')}</option>
+                            </select>
+                            <button
+                                type="button"
+                                className="search-sort-dir-btn"
+                                onClick={() => setSortDirection((d) => (d === 'asc' ? 'desc' : 'asc'))}
+                                title={sortDirection === 'asc' ? 'Ascending' : 'Descending'}
+                                aria-label="Toggle sort direction"
+                            >
+                                {sortDirection === 'asc' ? '↑' : '↓'}
+                            </button>
+                        </div>
+
+                        <label className="search-inline-check">
+                            <input
+                                type="checkbox"
+                                checked={showDirectoriesOnly}
+                                onChange={(e) => setShowDirectoriesOnly(e.target.checked)}
+                            />
+                            <span>{t('search.dirsOnly', 'Folders only')}</span>
+                        </label>
+                    </div>
+
+                    {searchScope === 'current' && currentDirectory && (
+                        <div className="search-active-dir-bar" title={currentDirectory}>
+                            <span>{t('search.searchingIn', 'Folder')}:</span>
+                            <code>{currentDirectory}</code>
+                        </div>
+                    )}
 
                     {/* Autocompletion Suggestions Dropdown */}
                     {showSuggestions && suggestions.length > 0 && !isSearching && isInputFocused && (
@@ -1755,6 +1922,15 @@ const GlobalSearch = ({ isOpen, onClose }) => {
                                                 <span className="result-name">{result.name}</span>
                                                 {result.isDirectory && (
                                                     <span className="result-type-indicator">(Directory)</span>
+                                                )}
+                                                {!result.isDirectory && result.extension && (
+                                                    <span className="result-ext-pill">.{result.extension}</span>
+                                                )}
+                                                {!result.isDirectory && result.size_in_bytes !== null && result.size_in_bytes !== undefined && (
+                                                    <span className="result-meta-pill">{formatFileSize(result.size_in_bytes)}</span>
+                                                )}
+                                                {result.last_modified && (
+                                                    <span className="result-meta-pill">{result.last_modified}</span>
                                                 )}
                                             </div>
                                             <div

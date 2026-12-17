@@ -1,6 +1,12 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { getFileType } from '../../utils/formatters';
-import { MODIFIED_DATE_MODES, groupFileItems } from '../../utils/fileGrouping';
+import {
+    MODIFIED_DATE_PARTS,
+    parseModifiedDateParts,
+    toggleModifiedDatePart,
+    getModifiedBadgeLabel,
+    groupFileItems,
+} from '../../utils/fileGrouping';
 import { joinPath, normalizePath } from '../../utils/pathUtils';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
@@ -78,7 +84,7 @@ const FileList = ({
     const { openContextMenu } = useContextMenu();
     const { currentPath } = useHistory();
     const { settings } = useSettings();
-    const { t } = useTranslation();
+    const { t, language } = useTranslation();
     const [localDateMode, setLocalDateMode] = useState('default');
     const [localGroupBy, setLocalGroupBy] = useState('none');
     const modifiedDateMode = controlledDateMode !== undefined ? controlledDateMode : localDateMode;
@@ -304,13 +310,19 @@ const FileList = ({
         });
     };
 
-    const DATE_MODE_LABELS = {
-        default: t('columns.dateDefault', 'Default'),
-        year: t('columns.dateYear', 'Year only'),
-        month: t('columns.dateMonth', 'Month only'),
-        time: t('columns.dateTime', 'Time only'),
-        'year-month': t('columns.dateYearMonth', 'Year + Month'),
-        'year-month-time': t('columns.dateYearMonthTime', 'Year + Month + Time'),
+    const activeDateParts = useMemo(
+        () => parseModifiedDateParts(modifiedDateMode),
+        [modifiedDateMode]
+    );
+    const modifiedBadge = useMemo(
+        () => getModifiedBadgeLabel(modifiedDateMode, language),
+        [modifiedDateMode, language]
+    );
+    const DATE_PART_LABELS = {
+        year: t('columns.partYear', 'Year'),
+        month: t('columns.partMonth', 'Month'),
+        day: t('columns.partDay', 'Day'),
+        time: t('columns.partTime', 'Time'),
     };
 
     /**
@@ -854,8 +866,8 @@ const FileList = ({
                             title={t('columns.rightClickModified', 'Right-click for date format and grouping')}
                         >
                             Modified
-                            {modifiedDateMode !== 'default' && (
-                                <span className="column-mode-badge">{DATE_MODE_LABELS[modifiedDateMode] || modifiedDateMode}</span>
+                            {modifiedBadge && (
+                                <span className="column-mode-badge">{modifiedBadge}</span>
                             )}
                             {groupBy === 'modified' && <span className="column-group-badge">⊞</span>}
                             {sortConfig.key === 'last_modified' && (
@@ -903,19 +915,24 @@ const FileList = ({
                                 <div className="column-header-menu-title">
                                     {t('columns.dateFormat', 'Date Display')}
                                 </div>
-                                {MODIFIED_DATE_MODES.map((mode) => (
-                                    <button
-                                        key={mode}
-                                        type="button"
-                                        className={`column-header-menu-item ${modifiedDateMode === mode ? 'active' : ''}`}
-                                        onClick={() => {
-                                            setModifiedDateMode(mode);
-                                            setHeaderMenu(null);
-                                        }}
-                                    >
-                                        <span>{modifiedDateMode === mode ? '✓ ' : ''}{DATE_MODE_LABELS[mode]}</span>
-                                    </button>
-                                ))}
+                                {MODIFIED_DATE_PARTS.map((part) => {
+                                    const checked = Boolean(activeDateParts[part]);
+                                    return (
+                                        <button
+                                            key={part}
+                                            type="button"
+                                            className={`column-header-menu-item ${checked ? 'active' : ''}`}
+                                            role="menuitemcheckbox"
+                                            aria-checked={checked}
+                                            onClick={() => {
+                                                setModifiedDateMode(toggleModifiedDatePart(modifiedDateMode, part));
+                                            }}
+                                        >
+                                            <span className="column-menu-check">{checked ? '☑' : '☐'}</span>
+                                            <span>{DATE_PART_LABELS[part]}</span>
+                                        </button>
+                                    );
+                                })}
                                 <div className="column-header-menu-sep" />
                                 <button
                                     type="button"

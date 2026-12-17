@@ -50,6 +50,7 @@ commands.allow = [
   "remove_template",
   "search",
   "search_with_extension",
+  "search_in_directory",
   "add_paths_recursive",
   "add_path",
   "remove_path",

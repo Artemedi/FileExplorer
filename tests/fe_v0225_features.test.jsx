@@ -77,8 +77,8 @@ describe('v0.2.25 features: date modes, grouping, directory summary, F3 editor',
             last_modified: `2026-${idx < 8 ? '11' : '12'}-01 10:${String(idx).padStart(2, '0')}:00`,
         }));
         const breakdown = computeDirectoryBreakdown({ directories: [], files: manyFiles }, 'year-month-time', 10);
-        expect(breakdown.rolledUpFrom).toBe('year-month-time');
-        expect(breakdown.effectiveDateMode).toBe('year-month');
+        expect(breakdown.rolledUpFrom).toBe('y,m,t');
+        expect(breakdown.effectiveDateMode).toBe('y,m');
         expect(breakdown.originalUniqueCount).toBe(15);
         expect(breakdown.byDate).toHaveLength(2);
     });
@@ -142,11 +142,18 @@ describe('v0.2.25 features: date modes, grouping, directory summary, F3 editor',
             </I18nProvider>
         );
 
-        // Right-click Modified header -> choose Year only
+        // Right-click Modified header -> toggle Month & Day off to leave Year only
         fireEvent.contextMenu(screen.getByText('Modified'));
-        fireEvent.click(screen.getByText('Year only'));
+        fireEvent.click(screen.getByText('Month'));
+        fireEvent.click(screen.getByText('Day'));
         expect(screen.getAllByText('2026').length).toBeGreaterThanOrEqual(2);
         expect(screen.getByText('2025')).toBeInTheDocument();
+
+        // Toggle Day and Time on -> compact badge Y·D·T and formatted timestamp with day+time
+        fireEvent.click(screen.getByText('Day'));
+        fireEvent.click(screen.getByText('Time'));
+        expect(screen.getByText('Y·D·T')).toBeInTheDocument();
+        expect(screen.getByText('2025-02 14:20')).toBeInTheDocument();
 
         // Right-click Type header -> Group by Type
         fireEvent.contextMenu(screen.getByText('Type'));

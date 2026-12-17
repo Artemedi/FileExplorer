@@ -2,17 +2,9 @@ import React, { useMemo } from 'react';
 import FileIcon from './FileIcon';
 import { formatFileSize, formatDate, getFileType } from '../../utils/formatters';
 import { getDirectoryPath, getFileName } from '../../utils/pathUtils';
-import { computeDirectoryBreakdown } from '../../utils/fileGrouping';
+import { computeDirectoryBreakdown, getModifiedModeDisplayName } from '../../utils/fileGrouping';
 import { useTranslation } from '../../i18n';
 import './detailsPanel.css';
-
-const DATE_MODE_LABELS = {
-    year: 'Year',
-    month: 'Month',
-    time: 'Time',
-    'year-month': 'Year + Month',
-    'year-month-time': 'Year + Month + Time',
-};
 
 /**
  * Component that displays detailed information about a selected item,
@@ -143,7 +135,7 @@ const DetailsPanel = ({
 
                     <div className="details-section">
                         <h4 className="details-section-title">
-                            {t('details.byDate', 'By Date')} ({DATE_MODE_LABELS[breakdown.effectiveDateMode] || breakdown.effectiveDateMode})
+                            {t('details.byDate', 'By Date')} ({getModifiedModeDisplayName(breakdown.effectiveDateMode, t)})
                         </h4>
                         {breakdown.rolledUpFrom && (
                             <div className="details-breakdown-note">
@@ -151,9 +143,9 @@ const DetailsPanel = ({
                                     'details.dateRolledUp',
                                     {
                                         count: breakdown.originalUniqueCount,
-                                        mode: DATE_MODE_LABELS[breakdown.effectiveDateMode] || breakdown.effectiveDateMode,
+                                        mode: getModifiedModeDisplayName(breakdown.effectiveDateMode, t),
                                     },
-                                    `Too many unique timestamps (${breakdown.originalUniqueCount}); aggregated by ${DATE_MODE_LABELS[breakdown.effectiveDateMode] || breakdown.effectiveDateMode}.`
+                                    `Too many unique timestamps (${breakdown.originalUniqueCount}); aggregated by ${getModifiedModeDisplayName(breakdown.effectiveDateMode, t)}.`
                                 )}
                             </div>
                         )}
