@@ -191,7 +191,10 @@ export default function ContextMenuProvider({ children }) {
                 invoke('clipboard_sequence_number').catch(() => null),
                 invoke('clipboard_get_files').catch(() => null),
             ]);
-            const hasFiles = Boolean(sysFiles && Array.isArray(sysFiles.paths) && sysFiles.paths.length > 0);
+            const hasFiles = Boolean(
+                sysFiles &&
+                ((Array.isArray(sysFiles.paths) && sysFiles.paths.length > 0) || Boolean(sysFiles.has_virtual_files))
+            );
             setSystemClipboardHasFiles(hasFiles);
             return { seq, sysFiles, hasFiles };
         } catch {
@@ -314,11 +317,12 @@ export default function ContextMenuProvider({ children }) {
         let activeItems = clipboard.items || [];
         let activeOperation = clipboard.operation;
         let usingSystemClipboard = false;
+        let virtualClipboardInfo = null;
 
         try {
             const seq = await invoke('clipboard_sequence_number').catch(() => null);
             const hasNewExternalSeq =
-                typeof seq === 'number' && seq !== lastOurSequenceRef.current;
+                typeof seq === 'number' && seq > 0 && seq !== lastOurSequenceRef.current;
             if (hasNewExternalSeq || activeItems.length === 0) {
                 const sysFiles = await invoke('clipboard_get_files').catch(() => null);
                 if (sysFiles && Array.isArray(sysFiles.paths) && sysFiles.paths.length > 0) {
@@ -328,10 +332,57 @@ export default function ContextMenuProvider({ children }) {
                     }));
                     activeOperation = sysFiles.cut ? 'cut' : 'copy';
                     usingSystemClipboard = true;
+                } else if (sysFiles && sysFiles.has_virtual_files) {
+                    virtualClipboardInfo = sysFiles;
+                    usingSystemClipboard = true;
+                } else if (hasNewExternalSeq && lastOurSequenceRef.current !== null) {
+                    // System clipboard changed externally (e.g. text or unsupported format copied in RDP);
+                    // do not silently paste stale internal Explr clipboard items.
+                    activeItems = [];
+                    setClipboard({ items: [], operation: null });
                 }
             }
         } catch {
             // Fall back to internal clipboard when system clipboard query is unavailable
+        }
+
+        if (virtualClipboardInfo) {
+            if (isSftpPath(destRoot)) {
+                showError('Pasting virtual RDP/clipboard files directly to SFTP is not supported yet — paste to a local folder first.');
+                return;
+            }
+            const virtualCount = Array.isArray(virtualClipboardInfo.virtual_names) && virtualClipboardInfo.virtual_names.length > 0
+                ? virtualClipboardInfo.virtual_names.length
+                : 1;
+            const opTitle = virtualCount === 1 && virtualClipboardInfo.virtual_names?.[0]
+                ? virtualClipboardInfo.virtual_names[0]
+                : `RDP / Clipboard (${virtualCount})`;
+            const opId = startOperation({
+                kind: 'copy',
+                title: opTitle,
+                subtitle: destRoot,
+                itemsTotal: virtualCount,
+            });
+            setIsProcessing(true);
+            try {
+                const pastedPaths = await invoke('clipboard_paste_virtual_files', {
+                    destinationDir: destRoot,
+                    operationId: opId,
+                });
+                const pastedCount = Array.isArray(pastedPaths) ? pastedPaths.length : virtualCount;
+                finishOperation(opId, 'completed');
+                showSuccess(`Pasted ${pastedCount} item(s) from clipboard`);
+                if (destRoot === currentPath) {
+                    await loadDirectory(currentPath);
+                }
+            } catch (error) {
+                const errMsg = error?.message || String(error);
+                finishOperation(opId, 'error', errMsg);
+                showError(`Failed to paste from RDP/system clipboard: ${errMsg}`);
+            } finally {
+                setIsProcessing(false);
+            }
+            return;
         }
 
         if (!activeItems.length) return;

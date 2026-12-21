@@ -5,7 +5,7 @@
 <img src="./src-tauri/assets/images/original.png" alt="Логотип Explr" width="100"/>
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release](https://img.shields.io/badge/Release-v0.2.26-blue.svg)](https://github.com/Artemedi/FileExplorer/releases/tag/v0.2.26)
+[![Release](https://img.shields.io/badge/Release-v0.2.27-blue.svg)](https://github.com/Artemedi/FileExplorer/releases/tag/v0.2.27)
 
 **Высокопроизводительный кроссплатформенный файловый менеджер на Rust, Tauri v2 и React 19**
 

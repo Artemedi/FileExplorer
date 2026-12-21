@@ -154,6 +154,7 @@ fn all_commands() -> fn(Invoke) -> bool {
         // System clipboard commands
         clipboard_commands::clipboard_set_files,
         clipboard_commands::clipboard_get_files,
+        clipboard_commands::clipboard_paste_virtual_files,
         clipboard_commands::clipboard_sequence_number,
     ]
 }

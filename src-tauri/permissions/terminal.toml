@@ -117,6 +117,7 @@ commands.allow = [
   "get_log_file_path",
   "clipboard_set_files",
   "clipboard_get_files",
+  "clipboard_paste_virtual_files",
   "clipboard_sequence_number",
 ]
 

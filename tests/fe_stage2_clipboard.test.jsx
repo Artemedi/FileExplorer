@@ -166,4 +166,54 @@ describe('ContextMenuProvider Windows CF_HDROP clipboard integration', () => {
         });
         expect(loadDirectory).toHaveBeenCalledWith('C:\\Dest');
     });
+
+    test('pastes virtual RDP OLE files via clipboard_paste_virtual_files and never falls back to stale local clipboard', async () => {
+        let seq = 10;
+        const loadDirectory = vi.fn().mockResolvedValue(true);
+
+        mockInvoke.mockImplementation(async (cmd) => {
+            if (cmd === 'clipboard_set_files') {
+                seq = 10;
+                return seq;
+            }
+            if (cmd === 'clipboard_sequence_number') return seq;
+            if (cmd === 'clipboard_get_files') {
+                return seq === 101
+                    ? { paths: [], virtual_names: ['dump.sql'], has_virtual_files: true, cut: false }
+                    : null;
+            }
+            if (cmd === 'clipboard_paste_virtual_files') {
+                return ['C:\\Dest\\dump.sql'];
+            }
+            return null;
+        });
+
+        const { getCtx } = renderClipboardHarness({ currentPath: 'C:\\Dest', loadDirectory });
+
+        await act(async () => {
+            await getCtx().copyToClipboard([{ name: 'stale.txt', path: 'C:\\Old\\stale.txt' }]);
+        });
+
+        // Simulate RDP copy (FileGroupDescriptorW + FileContents)
+        seq = 101;
+
+        await act(async () => {
+            await getCtx().pasteFromClipboard();
+        });
+
+        expect(mockInvoke).toHaveBeenCalledWith('clipboard_paste_virtual_files', {
+            destinationDir: 'C:\\Dest',
+            operationId: expect.any(String),
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith('copy_file_or_dir', expect.anything());
+        expect(loadDirectory).toHaveBeenCalledWith('C:\\Dest');
+
+        // Simulate external non-file clipboard change (e.g., text copied in RDP): stale buffer must NOT paste
+        mockInvoke.mockClear();
+        seq = 102;
+        await act(async () => {
+            await getCtx().pasteFromClipboard();
+        });
+        expect(mockInvoke).not.toHaveBeenCalledWith('copy_file_or_dir', expect.anything());
+    });
 });

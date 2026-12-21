@@ -1,5 +1,12 @@
 # История изменений (Changelog)
 
+## [0.2.27] - 2026-12-21
+
+### Исправлено и улучшено
+- **Нативная вставка файлов из RDP-буфера обмена (`CLIPRDR` / Windows OLE):**
+  - В `clipboard_commands.rs` добавлена поддержка виртуальных файлов Windows через COM `OleGetClipboard` (`FileGroupDescriptorW` + потоковый `FileContents` `IStream` / `HGLOBAL`) и новая команда `clipboard_paste_virtual_files` с защитой от path traversal и событиями прогресса `operation-progress` (`OperationsIndicator`).
+  - В `ContextMenuProvider.jsx` устранено залипание старого локального буфера при внешнем изменении `clipboard_sequence_number`: теперь копирование файлов в RDP (`mstsc.exe`) и вставка `Ctrl+V` в Explr переносят файлы напрямую из RDP-сессии.
+
 ## [0.2.26] - 2026-12-17
 
 ### Улучшено и исправлено
