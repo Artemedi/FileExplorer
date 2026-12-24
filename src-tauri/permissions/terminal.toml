@@ -8,6 +8,7 @@ commands.allow = [
   "open_with_dialog",
   "read_text_file_window",
   "save_text_file",
+  "get_directory_stats",
   "create_file",
   "create_directory",
   "rename",

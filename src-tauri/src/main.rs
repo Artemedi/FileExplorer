@@ -28,6 +28,7 @@ fn all_commands() -> fn(Invoke) -> bool {
         file_system_operation_commands::open_with_dialog,
         file_system_operation_commands::read_text_file_window,
         file_system_operation_commands::save_text_file,
+        file_system_operation_commands::get_directory_stats,
         file_system_operation_commands::create_file,
         file_system_operation_commands::create_directory,
         file_system_operation_commands::rename,

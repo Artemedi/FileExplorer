@@ -154,7 +154,9 @@
     "byType": "By Type",
     "byDate": "By Date",
     "otherItems": "other items",
-    "dateRolledUp": "Too many unique timestamps ({count}); aggregated by {mode}."
+    "dateRolledUp": "Too many unique timestamps ({count}); aggregated by {mode}.",
+    "calculatingSize": "Calculating...",
+    "contains": "Contains"
   },
   "editor": {
     "largeReadonly": "Read-only window",

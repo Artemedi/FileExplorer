@@ -237,4 +237,36 @@ describe('v0.2.25 features: date modes, grouping, directory summary, F3 editor',
         fireEvent.click(screen.getByRole('button', { name: /next/i }));
         await screen.findByDisplayValue('chunk-2');
     });
+
+    test('DetailsPanel computes recursive directory size on demand via get_directory_stats', async () => {
+        mockInvoke.mockImplementation(async (cmd) => {
+            if (cmd === 'get_directory_stats') {
+                return {
+                    size_in_bytes: 2048,
+                    total_files: 7,
+                    total_folders: 2,
+                    truncated: false,
+                };
+            }
+            return null;
+        });
+
+        render(
+            <I18nProvider>
+                <DetailsPanel
+                    item={{
+                        name: 'Projects',
+                        path: 'E:\\Projects',
+                        isDirectory: true,
+                        sub_file_count: 1,
+                        sub_dir_count: 1,
+                    }}
+                />
+            </I18nProvider>
+        );
+
+        await screen.findByText(/2 KB/i);
+        expect(screen.getByText(/7 files, 2 folders/i)).toBeInTheDocument();
+        expect(mockInvoke).toHaveBeenCalledWith('get_directory_stats', { path: 'E:\\Projects' });
+    });
 });

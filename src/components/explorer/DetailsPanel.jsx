@@ -1,10 +1,14 @@
-import React, { useMemo } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import FileIcon from './FileIcon';
 import { formatFileSize, formatDate, getFileType } from '../../utils/formatters';
 import { getDirectoryPath, getFileName } from '../../utils/pathUtils';
 import { computeDirectoryBreakdown, getModifiedModeDisplayName } from '../../utils/fileGrouping';
 import { useTranslation } from '../../i18n';
 import './detailsPanel.css';
+
+const DIR_STATS_CACHE_TTL_MS = 15_000;
+const dirStatsCache = new Map();
 
 /**
  * Component that displays detailed information about a selected item,
@@ -19,6 +23,49 @@ const DetailsPanel = ({
     modifiedDateMode = 'default',
 }) => {
     const { t } = useTranslation();
+    const [dirStats, setDirStats] = useState(null);
+    const [isCalculatingSize, setIsCalculatingSize] = useState(false);
+
+    const isSelectedDirectory = Boolean(
+        item && !isMultipleSelection && (item.isDirectory || 'sub_file_count' in item || item.is_directory)
+    );
+    const selectedDirPath = isSelectedDirectory ? item?.path || '' : '';
+
+    useEffect(() => {
+        if (!selectedDirPath || selectedDirPath.startsWith('sftp:')) {
+            setDirStats(null);
+            setIsCalculatingSize(false);
+            return undefined;
+        }
+
+        const cached = dirStatsCache.get(selectedDirPath);
+        if (cached && Date.now() - cached.ts < DIR_STATS_CACHE_TTL_MS) {
+            setDirStats(cached.stats);
+            setIsCalculatingSize(false);
+            return undefined;
+        }
+
+        let cancelled = false;
+        setDirStats(null);
+        setIsCalculatingSize(true);
+
+        invoke('get_directory_stats', { path: selectedDirPath })
+            .then((stats) => {
+                if (cancelled || !stats) return;
+                dirStatsCache.set(selectedDirPath, { stats, ts: Date.now() });
+                setDirStats(stats);
+            })
+            .catch(() => {
+                if (!cancelled) setDirStats(null);
+            })
+            .finally(() => {
+                if (!cancelled) setIsCalculatingSize(false);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [selectedDirPath]);
 
     const breakdown = useMemo(() => {
         if (item || isMultipleSelection || !directoryData) return null;
@@ -177,12 +224,23 @@ const DetailsPanel = ({
     }
 
     // Determine if item is a directory or file
-    const isDirectory = Boolean(item.isDirectory || 'sub_file_count' in item || item.is_directory);
+    const isDirectory = isSelectedDirectory;
 
     // Format size
     const size = isDirectory
-        ? `${item.sub_file_count || 0} files, ${item.sub_dir_count || 0} folders`
+        ? isCalculatingSize
+            ? t('details.calculatingSize', 'Calculating...')
+            : dirStats
+                ? `${dirStats.truncated ? '≥ ' : ''}${formatFileSize(dirStats.size_in_bytes)}`
+                : `${item.sub_file_count || 0} files, ${item.sub_dir_count || 0} folders`
         : formatFileSize(item.size_in_bytes);
+
+    const effectiveBytes = isDirectory ? dirStats?.size_in_bytes : item.size_in_bytes;
+    const dirContentsSummary = isDirectory
+        ? dirStats
+            ? `${dirStats.truncated ? '≥ ' : ''}${dirStats.total_files} files, ${dirStats.total_folders} folders`
+            : `${item.sub_file_count || 0} files, ${item.sub_dir_count || 0} folders`
+        : null;
 
     // Get file type
     const fileType = isDirectory ? 'Folder' : getFileType(item.name);
@@ -236,11 +294,18 @@ const DetailsPanel = ({
                         <span className="details-label">Size:</span>
                         <span className="details-value">
                           {size}
-                            {!isDirectory && item.size_in_bytes != null && (
-                                <span className="details-value-secondary"> ({item.size_in_bytes.toLocaleString()} bytes)</span>
+                            {effectiveBytes != null && (
+                                <span className="details-value-secondary"> ({effectiveBytes.toLocaleString()} bytes)</span>
                             )}
                         </span>
                     </div>
+
+                    {isDirectory && dirContentsSummary && (
+                        <div className="details-row">
+                            <span className="details-label">{t('details.contains', 'Contains')}:</span>
+                            <span className="details-value">{dirContentsSummary}</span>
+                        </div>
+                    )}
 
                     {!isDirectory && (
                         <div className="details-row">

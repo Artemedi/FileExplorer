@@ -154,7 +154,9 @@
     "byType": "По типу",
     "byDate": "По дате",
     "otherItems": "прочих элементов",
-    "dateRolledUp": "Слишком много уникальных отметок ({count}); сгруппировано по: {mode}."
+    "dateRolledUp": "Слишком много уникальных отметок ({count}); сгруппировано по: {mode}.",
+    "calculatingSize": "Подсчёт...",
+    "contains": "Содержит"
   },
   "editor": {
     "largeReadonly": "Окно только для чтения",

@@ -399,6 +399,89 @@ pub async fn save_text_file(path: String, content: String) -> Result<(), String>
     run_blocking(move || save_text_file_sync(&path, &content)).await
 }
 
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct DirectoryStats {
+    pub size_in_bytes: u64,
+    pub total_files: usize,
+    pub total_folders: usize,
+    pub truncated: bool,
+}
+
+static DIR_STATS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn get_directory_stats_sync(
+    path: &str,
+    my_gen: u64,
+    max_duration: std::time::Duration,
+) -> Result<DirectoryStats, String> {
+    let path_obj = Path::new(path);
+    if !path_obj.exists() || !path_obj.is_dir() {
+        return Err(Error::new(
+            ErrorCode::ResourceNotFound,
+            format!("Directory does not exist: {path}"),
+        )
+        .to_json());
+    }
+
+    let started = std::time::Instant::now();
+    let mut size_in_bytes: u64 = 0;
+    let mut total_files: usize = 0;
+    let mut total_folders: usize = 0;
+    let mut truncated = false;
+    let mut seen: usize = 0;
+
+    for entry_res in walkdir::WalkDir::new(path_obj)
+        .min_depth(1)
+        .follow_links(false)
+        .into_iter()
+    {
+        seen += 1;
+        if seen.is_multiple_of(256) {
+            if DIR_STATS_GEN.load(std::sync::atomic::Ordering::Relaxed) != my_gen {
+                truncated = true;
+                break;
+            }
+            if started.elapsed() >= max_duration {
+                truncated = true;
+                break;
+            }
+        }
+
+        let entry = match entry_res {
+            Ok(e) => e,
+            Err(_) => continue,
+        };
+        let ft = entry.file_type();
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_dir() {
+            total_folders += 1;
+        } else if ft.is_file() {
+            total_files += 1;
+            if let Ok(meta) = entry.metadata() {
+                size_in_bytes = size_in_bytes.saturating_add(meta.len());
+            }
+        }
+    }
+
+    Ok(DirectoryStats {
+        size_in_bytes,
+        total_files,
+        total_folders,
+        truncated,
+    })
+}
+
+#[tauri::command]
+pub async fn get_directory_stats(path: String) -> Result<DirectoryStats, String> {
+    let my_gen = DIR_STATS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    run_blocking(move || {
+        get_directory_stats_sync(&path, my_gen, std::time::Duration::from_secs(15))
+    })
+    .await
+}
+
 /// Opens a directory at the given path and returns its contents as a json string.
 ///
 /// # Arguments
@@ -3853,5 +3936,26 @@ mod tests_file_system_operation_commands {
         assert!(large_win.is_large_readonly);
         assert_eq!(large_win.bytes_read, 8192);
         assert_eq!(large_win.offset, 1024);
+    }
+
+    #[test]
+    fn test_get_directory_stats_recursive_size_and_counts() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let sub = temp_dir.path().join("nested");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(temp_dir.path().join("a.bin"), vec![1u8; 1000]).unwrap();
+        fs::write(sub.join("b.bin"), vec![2u8; 2500]).unwrap();
+
+        let gen = DIR_STATS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let stats = get_directory_stats_sync(
+            temp_dir.path().to_str().unwrap(),
+            gen,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(stats.size_in_bytes, 3500);
+        assert_eq!(stats.total_files, 2);
+        assert_eq!(stats.total_folders, 1);
+        assert!(!stats.truncated);
     }
 }
