@@ -27,7 +27,7 @@ const MAX_UNZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Short retry backoff delays (ms) for transient Windows sharing/lock violations
 /// (e.g. Windows Defender or Search Indexer briefly holding a newly created file).
-#[cfg(any(target_os = "windows", test))]
+#[cfg(target_os = "windows")]
 const SHARING_VIOLATION_RETRY_DELAYS_MS: [u64; 3] = [50, 100, 180];
 
 #[cfg(any(target_os = "windows", test))]
@@ -5104,23 +5104,26 @@ mod tests_file_system_operation_commands {
         let root = temp_dir.path();
 
         // Verify Win32 search pattern preserves trailing backslash on both `C:\` and `\\?\C:\`
-        let encode_nul = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"C:\")),
-            encode_nul(r"C:\*")
-        );
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\")),
-            encode_nul(r"\\?\C:\*")
-        );
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\\")),
-            encode_nul(r"\\?\C:\*")
-        );
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"\\server\share\")),
-            encode_nul(r"\\server\share\*")
-        );
+        #[cfg(target_os = "windows")]
+        {
+            let encode_nul = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"C:\")),
+                encode_nul(r"C:\*")
+            );
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\")),
+                encode_nul(r"\\?\C:\*")
+            );
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\\")),
+                encode_nul(r"\\?\C:\*")
+            );
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"\\server\share\")),
+                encode_nul(r"\\server\share\*")
+            );
+        }
 
         for i in 0..1500usize {
             let file_path = root.join(format!("item_{i:04}.dat"));
@@ -5233,23 +5236,26 @@ mod tests_file_system_operation_commands {
         let root = temp_dir.path();
 
         // Verify Win32 search pattern preserves trailing backslash on both `C:\` and `\\?\C:\`
-        let encode_nul = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"C:\")),
-            encode_nul(r"C:\*")
-        );
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\")),
-            encode_nul(r"\\?\C:\*")
-        );
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\\")),
-            encode_nul(r"\\?\C:\*")
-        );
-        assert_eq!(
-            win32_fast_dir::build_search_pattern(Path::new(r"\\server\share\")),
-            encode_nul(r"\\server\share\*")
-        );
+        #[cfg(target_os = "windows")]
+        {
+            let encode_nul = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"C:\")),
+                encode_nul(r"C:\*")
+            );
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\")),
+                encode_nul(r"\\?\C:\*")
+            );
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\\")),
+                encode_nul(r"\\?\C:\*")
+            );
+            assert_eq!(
+                win32_fast_dir::build_search_pattern(Path::new(r"\\server\share\")),
+                encode_nul(r"\\server\share\*")
+            );
+        }
 
         let target_dir = temp_dir.path().join("real_target");
         fs::create_dir(&target_dir).unwrap();

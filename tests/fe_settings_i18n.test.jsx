@@ -140,9 +140,9 @@ describe('TP-FE-STATE-09 & TP-IPC-01: SettingsProvider, ThemeProvider & Notifica
 
         await waitFor(() => {
             expect(screen.getByTestId('theme')).toHaveTextContent('light');
+            expect(screen.getByTestId('darkmode')).toHaveTextContent('false');
+            expect(mountCount).toBe(1);
         });
-        expect(screen.getByTestId('darkmode')).toHaveTextContent('false');
-        expect(mountCount).toBe(1);
 
         fireEvent.click(screen.getByRole('button', { name: 'Toggle' }));
 

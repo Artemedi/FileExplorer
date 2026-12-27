@@ -463,6 +463,22 @@ pub async fn get_file_lockers(paths: Vec<String>) -> Result<Vec<FileLockerProces
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn empty_input_returns_no_lockers_cross_platform() {
+        let res = get_file_lockers(Vec::new())
+            .await
+            .expect("empty get_file_lockers call should succeed");
+        assert!(res.is_empty());
+
+        let sample = FileLockerProcess {
+            pid: 42,
+            app_name: "explr".to_string(),
+            process_type: "Application".to_string(),
+            locked_paths: vec!["test.sql".to_string()],
+        };
+        assert_eq!(sample.pid, 42);
+    }
+
     #[cfg(target_os = "windows")]
     #[tokio::test]
     async fn detects_current_process_holding_open_file_and_nested_directory_handle() {

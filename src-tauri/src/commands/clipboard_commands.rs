@@ -1447,7 +1447,25 @@ mod tests {
                 .to_string_lossy()
                 .contains(".explr-vclip-tmp-")));
 
-        // 3) Conflict modes: Skip, KeepBoth, Overwrite
+        // 3) Conflict modes: parse() + Skip, KeepBoth, Overwrite
+        assert_eq!(
+            VirtualPasteConflictMode::parse(None),
+            Ok(VirtualPasteConflictMode::KeepBoth)
+        );
+        assert_eq!(
+            VirtualPasteConflictMode::parse(Some("keep_both")),
+            Ok(VirtualPasteConflictMode::KeepBoth)
+        );
+        assert_eq!(
+            VirtualPasteConflictMode::parse(Some("overwrite")),
+            Ok(VirtualPasteConflictMode::Overwrite)
+        );
+        assert_eq!(
+            VirtualPasteConflictMode::parse(Some("skip")),
+            Ok(VirtualPasteConflictMode::Skip)
+        );
+        assert!(VirtualPasteConflictMode::parse(Some("invalid_mode")).is_err());
+
         let mut remap_skip = HashMap::new();
         assert_eq!(
             resolve_virtual_paste_target(
@@ -1470,6 +1488,17 @@ mod tests {
         )
         .expect("keep_both should resolve unique sibling");
         assert_eq!(dup_target, tmp.path().join("dump (1).sql"));
+
+        let mut remap_overwrite = HashMap::new();
+        let overwrite_target = resolve_virtual_paste_target(
+            tmp.path(),
+            "dump.sql",
+            false,
+            VirtualPasteConflictMode::Overwrite,
+            &mut remap_overwrite,
+        )
+        .expect("overwrite should resolve direct target path");
+        assert_eq!(overwrite_target, existing);
 
         // 4) Clean EOF atomically overwrites existing target
         let mut done = false;
