@@ -1,17 +1,20 @@
 import React, { useState, useCallback, useEffect, useRef, useMemo } from 'react';
 import { useTheme } from '../providers/ThemeProvider';
-import { getSftpParentRemotePath } from '../utils/pathUtils';
+import { getSftpParentRemotePath, getDirectoryPath } from '../utils/pathUtils';
+import { isArchivePath, parseArchivePath, getArchiveParentPath } from '../utils/archivePaths';
 import { useFileSystem } from '../providers/FileSystemProvider';
 import { useContextMenu } from '../providers/ContextMenuProvider';
 import { useHistory } from '../providers/HistoryProvider';
 import { useSettings } from '../providers/SettingsProvider';
 import { useSftp } from '../providers/SftpProvider';
 import { useOperations } from '../providers/OperationsProvider';
+import { useUndo } from '../providers/UndoProvider';
 import OperationsIndicator from '../components/common/OperationsIndicator';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { showError, showConfirm, showSuccess } from '../utils/NotificationSystem';
 import { getFileType } from '../utils/formatters';
+import { isOperationCancelledError } from '../utils/fileLockUtils';
 
 // Core Components
 import Sidebar from '../components/sidebar/Sidebar';
@@ -28,6 +31,7 @@ import { useTranslation } from '../i18n';
 // Additional Components
 import CreateFileButton from '../components/explorer/CreateFileButton';
 import RenameModal from '../components/common/RenameModal';
+import BulkRenameModal from '../components/common/BulkRenameModal';
 import PermissionsModal from '../components/common/PermissionsModal';
 import Terminal from '../components/terminal/Terminal';
 import ConflictResolutionModal from '../components/common/ConflictResolutionModal';
@@ -39,6 +43,7 @@ import NetworkView from '../components/network/NetworkView';
 import TemplateList from '../components/templates/TemplateList';
 import PreviewModal from '../components/preview/PreviewModal';
 import TextEditorModal from '../components/editor/TextEditorModal';
+import FileLockersModal from '../components/common/FileLockersModal';
 
 // Hash Modals
 import HashFileModal from '../components/common/HashFileModal.jsx';
@@ -85,6 +90,11 @@ const MainLayout = () => {
     startOperationRef.current = startOperation;
     const finishOperationRef = useRef(finishOperation);
     finishOperationRef.current = finishOperation;
+    const { canUndo, performUndo } = useUndo();
+    const canUndoRef = useRef(canUndo);
+    canUndoRef.current = canUndo;
+    const performUndoRef = useRef(performUndo);
+    performUndoRef.current = performUndo;
     const { t } = useTranslation();
 
     // UI State - Initialize from settings
@@ -105,6 +115,13 @@ const MainLayout = () => {
     const [isTemplatesOpen, setIsTemplatesOpen] = useState(false);
     const [isRenameModalOpen, setIsRenameModalOpen] = useState(false);
     const [itemToRename, setItemToRename] = useState(null);
+    const [bulkRenameState, setBulkRenameState] = useState({
+        isOpen: false,
+        items: [],
+        directoryData: null,
+        directoryPath: '',
+        onRefresh: null,
+    });
     const [isPermissionsModalOpen, setIsPermissionsModalOpen] = useState(false);
     const [itemForPermissions, setItemForPermissions] = useState(null);
 
@@ -116,6 +133,12 @@ const MainLayout = () => {
     const [hashDisplayData, setHashDisplayData] = useState({ hash: '', fileName: '' });
     const [columnsPerRow, setColumnsPerRow] = useState(4); // Track columns for preview navigation
     const [editorItem, setEditorItem] = useState(null);
+    const [fileLockersModal, setFileLockersModal] = useState({
+        isOpen: false,
+        paths: [],
+        errorContext: null,
+        onRetry: null,
+    });
     const [dualPaneActiveState, setDualPaneActiveState] = useState({
         selectedItems: [],
         focusedItem: null,
@@ -401,7 +424,10 @@ const MainLayout = () => {
      * Effect to sync current directory with backend search engine context
      */
     useEffect(() => {
-        invoke('set_search_current_directory', { path: currentPath || null }).catch(() => {});
+        const searchDir = currentPath && isArchivePath(currentPath)
+            ? (getDirectoryPath(parseArchivePath(currentPath)?.archivePath) || null)
+            : (currentPath || null);
+        invoke('set_search_current_directory', { path: searchDir }).catch(() => {});
     }, [currentPath]);
 
     /**
@@ -539,6 +565,21 @@ const MainLayout = () => {
             }
         };
 
+        const handleOpenBulkRenameModal = (e) => {
+            const list = Array.isArray(e.detail?.items) ? e.detail.items.filter(Boolean) : [];
+            if (list.length >= 2) {
+                setIsRenameModalOpen(false);
+                setItemToRename(null);
+                setBulkRenameState({
+                    isOpen: true,
+                    items: list,
+                    directoryData: e.detail?.directoryData || currentDirDataRef.current || null,
+                    directoryPath: e.detail?.directoryPath || currentPathRef.current || '',
+                    onRefresh: typeof e.detail?.onRefresh === 'function' ? e.detail.onRefresh : null,
+                });
+            }
+        };
+
         // Improved hash event handlers with debug information
         /**
          * Handler for opening hash file modal
@@ -588,14 +629,28 @@ const MainLayout = () => {
         }
     };
 
+    const handleOpenFileLockersModal = (e) => {
+        const paths = Array.isArray(e.detail?.paths) ? e.detail.paths.filter(Boolean) : [];
+        if (paths.length > 0) {
+            setFileLockersModal({
+                isOpen: true,
+                paths,
+                errorContext: e.detail?.errorContext || null,
+                onRetry: typeof e.detail?.onRetry === 'function' ? e.detail.onRetry : null,
+            });
+        }
+    };
+
     document.addEventListener('open-templates', handleOpenTemplates);
     document.addEventListener('open-text-editor', handleOpenTextEditor);
+    document.addEventListener('open-file-lockers-modal', handleOpenFileLockersModal);
     document.addEventListener('show-properties', handleShowProperties);
     document.addEventListener('open-this-pc', handleOpenThisPC);
     document.addEventListener('open-network', handleOpenNetwork);
     document.addEventListener('open-settings', handleOpenSettings);
     document.addEventListener('toggle-terminal', handleToggleTerminal);
     document.addEventListener('open-rename-modal', handleOpenRenameModal);
+    document.addEventListener('open-bulk-rename-modal', handleOpenBulkRenameModal);
     document.addEventListener('open-permissions-modal', handleOpenPermissionsModal);
     document.addEventListener('open-hash-file-modal', handleOpenHashFileModal);
     document.addEventListener('open-hash-compare-modal', handleOpenHashCompareModal);
@@ -615,6 +670,10 @@ const MainLayout = () => {
 
         if (isSftpPath(targetDir)) {
             showError('Drag-and-drop into SFTP directories is not supported');
+            return;
+        }
+        if (isArchivePath(targetDir)) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
             return;
         }
 
@@ -640,6 +699,10 @@ const MainLayout = () => {
                 finishOperationRef.current(opId, 'done');
                 count++;
             } catch (e) {
+                if (isOperationCancelledError(e)) {
+                    finishOperationRef.current(opId, 'cancelled');
+                    continue;
+                }
                 finishOperationRef.current(opId, 'error', e?.message || e);
                 console.error('Failed to copy dropped file:', e);
             }
@@ -663,12 +726,14 @@ const MainLayout = () => {
             if (unlistenTauriDrop) unlistenTauriDrop();
             document.removeEventListener('open-templates', handleOpenTemplates);
             document.removeEventListener('open-text-editor', handleOpenTextEditor);
+            document.removeEventListener('open-file-lockers-modal', handleOpenFileLockersModal);
             document.removeEventListener('show-properties', handleShowProperties);
             document.removeEventListener('open-this-pc', handleOpenThisPC);
             document.removeEventListener('open-network', handleOpenNetwork);
             document.removeEventListener('open-settings', handleOpenSettings);
             document.removeEventListener('toggle-terminal', handleToggleTerminal);
             document.removeEventListener('open-rename-modal', handleOpenRenameModal);
+            document.removeEventListener('open-bulk-rename-modal', handleOpenBulkRenameModal);
             document.removeEventListener('open-permissions-modal', handleOpenPermissionsModal);
             document.removeEventListener('open-hash-file-modal', handleOpenHashFileModal);
             document.removeEventListener('open-hash-compare-modal', handleOpenHashCompareModal);
@@ -724,6 +789,14 @@ const MainLayout = () => {
     const handleGoUp = useCallback(() => {
         const path = currentPathRef.current;
         if (!path) return;
+
+        if (isArchivePath(path)) {
+            const parent = getArchiveParentPath(path);
+            if (parent) {
+                loadDirectory(parent);
+            }
+            return;
+        }
 
         if (isSftpPath(path)) {
             const parsed = parseSftpPath(path);
@@ -786,6 +859,29 @@ const MainLayout = () => {
             return false;
         };
 
+        const isUndoBlockedTarget = (target) => {
+            if (!target) return false;
+            if (
+                target instanceof HTMLInputElement ||
+                target instanceof HTMLTextAreaElement ||
+                target instanceof HTMLSelectElement
+            ) {
+                return true;
+            }
+            if (target.isContentEditable) {
+                return true;
+            }
+            if (
+                target.closest &&
+                target.closest(
+                    'input, textarea, select, [contenteditable="true"], .terminal-input, .xterm, .enhanced-terminal'
+                )
+            ) {
+                return true;
+            }
+            return false;
+        };
+
         /**
          * Keyboard event handler for shortcuts
          * @param {KeyboardEvent} e - The keyboard event
@@ -794,10 +890,37 @@ const MainLayout = () => {
             e.code === code || (typeof e.key === 'string' && e.key.toLowerCase() === lowerChar);
 
         const handleKeyDown = (e) => {
-            // Global search: Ctrl+Shift+F
-            if ((e.ctrlKey || e.metaKey) && e.shiftKey && matchesKey(e, 'KeyF', 'f')) {
+            const hasOpenModal = !!document.querySelector('[role="dialog"], .modal-overlay, .preview-modal-backdrop');
+
+            // Global search: Ctrl+Alt+F anywhere, or Ctrl+Shift+F outside explorer view
+            // (In explorer view, Ctrl+Shift+F toggles the active pane's inline Filter Strip!)
+            if (
+                (e.ctrlKey || e.metaKey) &&
+                ((e.altKey && matchesKey(e, 'KeyF', 'f')) ||
+                    (e.shiftKey && matchesKey(e, 'KeyF', 'f') && currentViewRef.current !== 'explorer'))
+            ) {
                 e.preventDefault();
                 setIsGlobalSearchOpen(true);
+                return;
+            }
+
+            // Global File Undo: Ctrl+Z / Cmd+Z (only outside editable controls, outside .xterm, and when no modal is open)
+            if (
+                (e.ctrlKey || e.metaKey) &&
+                !e.shiftKey &&
+                !e.altKey &&
+                matchesKey(e, 'KeyZ', 'z')
+            ) {
+                if (
+                    !hasOpenModal &&
+                    !isUndoBlockedTarget(e.target) &&
+                    !isUndoBlockedTarget(document.activeElement)
+                ) {
+                    if (canUndoRef.current) {
+                        e.preventDefault();
+                        performUndoRef.current();
+                    }
+                }
                 return;
             }
 
@@ -821,7 +944,6 @@ const MainLayout = () => {
             }
 
             // Disable explorer shortcuts whenever any modal is open or not in explorer view
-            const hasOpenModal = !!document.querySelector('[role="dialog"], .modal-overlay, .preview-modal-backdrop');
             if (hasOpenModal || currentViewRef.current !== 'explorer') {
                 return;
             }
@@ -829,14 +951,18 @@ const MainLayout = () => {
             // New folder: Ctrl+Shift+N
             if ((e.ctrlKey || e.metaKey) && e.shiftKey && matchesKey(e, 'KeyN', 'n')) {
                 e.preventDefault();
-                document.dispatchEvent(new CustomEvent('create-folder'));
+                if (!isArchivePath(currentPathRef.current)) {
+                    document.dispatchEvent(new CustomEvent('create-folder'));
+                }
                 return;
             }
 
             // New file: Ctrl+N
             if ((e.ctrlKey || e.metaKey) && !e.shiftKey && matchesKey(e, 'KeyN', 'n')) {
                 e.preventDefault();
-                document.dispatchEvent(new CustomEvent('create-file'));
+                if (!isArchivePath(currentPathRef.current)) {
+                    document.dispatchEvent(new CustomEvent('create-file'));
+                }
                 return;
             }
 
@@ -858,6 +984,7 @@ const MainLayout = () => {
 
             // Delete: Move selected/focused item(s) to trash
             if (e.key === 'Delete') {
+                if (isArchivePath(currentPathRef.current)) return;
                 const targetItems = selectedItemsRef.current.length > 0
                     ? selectedItemsRef.current
                     : (focusedItemRef.current ? [focusedItemRef.current] : []);
@@ -925,6 +1052,7 @@ const MainLayout = () => {
 
             // Cut: Ctrl+X
             if ((e.ctrlKey || e.metaKey) && matchesKey(e, 'KeyX', 'x')) {
+                if (isArchivePath(currentPathRef.current)) return;
                 const targetItems = selectedItemsRef.current.length > 0
                     ? selectedItemsRef.current
                     : (focusedItemRef.current ? [focusedItemRef.current] : []);
@@ -937,6 +1065,7 @@ const MainLayout = () => {
 
             // Paste: Ctrl+V
             if ((e.ctrlKey || e.metaKey) && matchesKey(e, 'KeyV', 'v')) {
+                if (isArchivePath(currentPathRef.current)) return;
                 if (clipboardRef.current?.items?.length > 0 || systemClipboardHasFilesRef.current) {
                     e.preventDefault();
                     pasteFromClipboard();
@@ -954,8 +1083,20 @@ const MainLayout = () => {
                 return;
             }
 
-            // Rename: F2
+            // Rename: F2 (opens BulkRenameModal when 2+ items are selected, or single RenameModal otherwise)
             if (e.key === 'F2') {
+                if (isArchivePath(currentPathRef.current)) return;
+                if (selectedItemsRef.current.length >= 2) {
+                    e.preventDefault();
+                    setBulkRenameState({
+                        isOpen: true,
+                        items: selectedItemsRef.current,
+                        directoryData: currentDirDataRef.current || null,
+                        directoryPath: currentPathRef.current || '',
+                        onRefresh: null,
+                    });
+                    return;
+                }
                 const target = selectedItemsRef.current.length === 1
                     ? selectedItemsRef.current[0]
                     : (selectedItemsRef.current.length === 0 && focusedItemRef.current ? focusedItemRef.current : null);
@@ -993,8 +1134,9 @@ const MainLayout = () => {
                 return;
             }
 
-            // Escape: Clear selection
+            // Escape: Clear selection (unless inline Filter Strip already handled Escape)
             if (e.key === 'Escape') {
+                if (e.defaultPrevented) return;
                 clearSelection();
                 document.dispatchEvent(new CustomEvent('clear-selection'));
                 return;
@@ -1154,6 +1296,7 @@ const MainLayout = () => {
 
     const effectiveDirData = isDualPane ? dualPaneActiveState.dirData : currentDirData;
     const effectiveDirPath = isDualPane ? dualPaneActiveState.path : currentPath;
+    const isReadOnlyArchiveView = Boolean(effectiveDirPath && isArchivePath(effectiveDirPath));
 
     /**
      * File operation handlers - use the existing context menu functionality
@@ -1174,12 +1317,22 @@ const MainLayout = () => {
     }, [clipboard.items, systemClipboardHasFiles, pasteFromClipboard]);
 
     const handleRenameToolbar = useCallback(() => {
-        if (activeSelectedItems.length !== 1) return;
+        if (activeSelectedItems.length === 0 || isReadOnlyArchiveView) return;
+        if (activeSelectedItems.length >= 2) {
+            document.dispatchEvent(new CustomEvent('open-bulk-rename-modal', {
+                detail: {
+                    items: activeSelectedItems,
+                    directoryData: effectiveDirData,
+                    directoryPath: effectiveDirPath,
+                }
+            }));
+            return;
+        }
         // Directly dispatch the event instead of calling renameItem to avoid conflicts
         document.dispatchEvent(new CustomEvent('open-rename-modal', {
             detail: { item: activeSelectedItems[0] }
         }));
-    }, [activeSelectedItems]);
+    }, [activeSelectedItems, isReadOnlyArchiveView, effectiveDirData, effectiveDirPath]);
 
     const handleDelete = useCallback(() => {
         if (activeSelectedItems.length === 0) return;
@@ -1232,7 +1385,7 @@ const MainLayout = () => {
                                 <button
                                     className="icon-button"
                                     onClick={handleCut}
-                                    disabled={activeSelectedItems.length === 0}
+                                    disabled={activeSelectedItems.length === 0 || isReadOnlyArchiveView}
                                     title={t('toolbar.cut')}
                                     aria-label="Cut selected items"
                                 >
@@ -1252,7 +1405,7 @@ const MainLayout = () => {
                                 <button
                                     className="icon-button"
                                     onClick={handlePaste}
-                                    disabled={(!clipboard.items || clipboard.items.length === 0) && !systemClipboardHasFiles}
+                                    disabled={((!clipboard.items || clipboard.items.length === 0) && !systemClipboardHasFiles) || isReadOnlyArchiveView}
                                     title={t('toolbar.paste')}
                                     aria-label="Paste items"
                                 >
@@ -1262,8 +1415,8 @@ const MainLayout = () => {
                                 <button
                                     className="icon-button"
                                     onClick={handleRenameToolbar}
-                                    disabled={activeSelectedItems.length !== 1}
-                                    title={t('toolbar.rename')}
+                                    disabled={activeSelectedItems.length === 0 || isReadOnlyArchiveView}
+                                    title={activeSelectedItems.length >= 2 ? t('bulkRename.menuLabel', 'Bulk Rename...') : t('toolbar.rename')}
                                     aria-label="Rename selected item"
                                 >
                                     <span className="icon icon-rename"></span>
@@ -1272,7 +1425,7 @@ const MainLayout = () => {
                                 <button
                                     className="icon-button"
                                     onClick={handleDelete}
-                                    disabled={activeSelectedItems.length === 0}
+                                    disabled={activeSelectedItems.length === 0 || isReadOnlyArchiveView}
                                     title={t('toolbar.delete')}
                                     aria-label="Delete selected items"
                                 >
@@ -1290,6 +1443,22 @@ const MainLayout = () => {
                             </div>
 
                             <div className="action-bar-right">
+                                <button
+                                    className="icon-button"
+                                    onClick={() => document.dispatchEvent(new CustomEvent('toggle-pane-filter'))}
+                                    title={t('filter.toggle', 'Filter current folder (Ctrl+Shift+F)')}
+                                    aria-label={t('filter.toggle', 'Filter current folder (Ctrl+Shift+F)')}
+                                >
+                                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                                        <path
+                                            d="M1.5 2.5h13l-5 6v4.2l-3 1.3V8.5l-5-6z"
+                                            stroke="currentColor"
+                                            strokeWidth="1.4"
+                                            strokeLinejoin="round"
+                                        />
+                                    </svg>
+                                </button>
+
                                 {currentView === 'explorer' && (
                                     <ViewModes
                                         currentMode={viewMode}
@@ -1507,6 +1676,28 @@ const MainLayout = () => {
                 onRename={handleRename}
             />
 
+            <BulkRenameModal
+                isOpen={bulkRenameState.isOpen}
+                onClose={() =>
+                    setBulkRenameState((prev) => ({
+                        ...prev,
+                        isOpen: false,
+                    }))
+                }
+                items={bulkRenameState.items}
+                directoryData={bulkRenameState.directoryData}
+                directoryPath={bulkRenameState.directoryPath}
+                onRenamed={async () => {
+                    if (typeof bulkRenameState.onRefresh === 'function') {
+                        await bulkRenameState.onRefresh();
+                    } else if (bulkRenameState.directoryPath) {
+                        await loadDirectory(bulkRenameState.directoryPath);
+                    } else if (currentPathRef.current) {
+                        await loadDirectory(currentPathRef.current);
+                    }
+                }}
+            />
+
             <PermissionsModal
                 isOpen={isPermissionsModalOpen}
                 onClose={() => {
@@ -1574,6 +1765,19 @@ const MainLayout = () => {
                         loadDirectory(currentPathRef.current, { silent: true });
                     }
                 }}
+            />
+
+            <FileLockersModal
+                isOpen={fileLockersModal.isOpen}
+                paths={fileLockersModal.paths}
+                errorContext={fileLockersModal.errorContext}
+                onRetry={fileLockersModal.onRetry}
+                onClose={() =>
+                    setFileLockersModal((prev) => ({
+                        ...prev,
+                        isOpen: false,
+                    }))
+                }
             />
 
             <ConflictResolutionModal />

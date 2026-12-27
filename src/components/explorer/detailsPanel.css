@@ -85,6 +85,7 @@
 .details-value {
     font-size: var(--font-size-sm);
     color: var(--text-primary);
+    font-variant-numeric: tabular-nums;
     flex-grow: 1;
     min-width: 0;
 }
@@ -158,6 +159,7 @@
 .details-breakdown-note {
     font-size: 11px;
     color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
     margin-bottom: 6px;
 }
 

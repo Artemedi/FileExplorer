@@ -857,7 +857,7 @@ describe('Final integration audit probes', () => {
         await waitFor(() => expect(resolveUser).toBeTypeOf('function'));
         await act(async () => resolveInitial('/initial-default'));
         expect(screen.getByTestId('loading')).toHaveTextContent('true');
-        expect(mockInvoke).not.toHaveBeenCalledWith('open_directory', { path: '/initial-default' });
+        expect(mockInvoke).not.toHaveBeenCalledWith('open_directory', expect.objectContaining({ path: '/initial-default' }));
         await act(async () => resolveUser(JSON.stringify(makeDirData('/user-choice', 1))));
         expect(screen.getByTestId('actual-path')).toHaveTextContent('/user-choice');
         expect(screen.getByTestId('loading')).toHaveTextContent('false');
@@ -937,8 +937,8 @@ describe('Final integration audit probes', () => {
         }
         renderWithProviders(<TabManager><Probe /></TabManager>);
         await waitFor(() => expect(screen.getByTestId('actual-path')).toHaveTextContent('/'));
-        expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/initial-default' });
-        expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/' });
+        expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/initial-default', skipChildCounts: true });
+        expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/', skipChildCounts: true });
         expect(screen.getByTestId('loading')).toHaveTextContent('false');
         expect(screen.getByTestId('error')).toBeEmptyDOMElement();
     });
@@ -964,7 +964,7 @@ describe('Final integration audit probes', () => {
         }
         renderWithProviders(<TabManager><Probe /></TabManager>);
         const volume = await screen.findByText('Same volume');
-        await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/same' }));
+        await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/same', skipChildCounts: true }));
         fireEvent.click(screen.getByText('Home'));
         expect(JSON.parse(localStorage.getItem('explr_saved_tabs')).find(t => t.id === 'tab-home').path).toBeNull();
         mockInvoke.mockClear();
@@ -976,7 +976,7 @@ describe('Final integration audit probes', () => {
         } finally {
             document.removeEventListener('force-explorer-view', showExplorer);
         }
-        expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/same' });
+        expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/same', skipChildCounts: true });
         const stored = JSON.parse(localStorage.getItem('explr_saved_tabs'));
         console.log('AUDIT-007 actual owner path:', stored.find(t => t.id === 'tab-home').path);
         expect(stored.find(t => t.id === 'tab-home').path).toBe('/same');
@@ -1008,7 +1008,7 @@ describe('Final integration audit probes', () => {
         }
         renderWithProviders(<TabManager><Probe /></TabManager>);
         const volume = await screen.findByText('Same volume');
-        await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/same' }));
+        await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: '/same', skipChildCounts: true }));
         fireEvent.click(screen.getByText('Home'));
         expect(JSON.parse(localStorage.getItem('explr_saved_tabs')).find(t => t.id === 'tab-home').path).toBeNull();
 

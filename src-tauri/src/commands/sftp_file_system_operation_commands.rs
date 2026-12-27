@@ -1,3 +1,5 @@
+use crate::commands::file_system_operation_commands::stream_reader_to_atomic_file;
+use crate::commands::operations_control::{OperationRegistration, OperationToken};
 use crate::commands::preview_commands::PreviewPayload;
 use crate::constants::get_app_base_dir;
 use crate::log_info;
@@ -47,20 +49,30 @@ pub(crate) fn emit_operation_progress(app: &tauri::AppHandle, payload: Operation
     let _ = app.emit_to("main", "operation-progress", payload);
 }
 
-pub(crate) fn copy_stream_with_progress<R: Read, W: Write, F>(
+pub(crate) fn copy_stream_with_progress_controlled<R: Read, W: Write, F>(
     reader: &mut R,
     writer: &mut W,
+    token: Option<&OperationToken>,
     mut on_chunk: F,
 ) -> Result<u64, String>
 where
     F: FnMut(u64),
 {
+    if let Some(tok) = token {
+        tok.checkpoint()?;
+    }
     let mut buf = vec![0u8; TRANSFER_BUFFER_BYTES];
     let mut copied = 0u64;
     loop {
+        if let Some(tok) = token {
+            tok.checkpoint()?;
+        }
         let n = reader.read(&mut buf).map_err(|e| e.to_string())?;
         if n == 0 {
             break;
+        }
+        if let Some(tok) = token {
+            tok.checkpoint()?;
         }
         writer.write_all(&buf[..n]).map_err(|e| e.to_string())?;
         copied = copied.saturating_add(n as u64);
@@ -68,6 +80,18 @@ where
     }
     writer.flush().map_err(|e| e.to_string())?;
     Ok(copied)
+}
+
+#[allow(dead_code)]
+pub(crate) fn copy_stream_with_progress<R: Read, W: Write, F>(
+    reader: &mut R,
+    writer: &mut W,
+    on_chunk: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64),
+{
+    copy_stream_with_progress_controlled(reader, writer, None, on_chunk)
 }
 
 const SFTP_TEMP_COUNTER_INIT: u64 = 1;
@@ -1728,6 +1752,12 @@ fn download_sftp_item_impl(
     app: Option<&tauri::AppHandle>,
     operation_id: Option<&str>,
 ) -> Result<String, String> {
+    let op_reg = OperationRegistration::register(operation_id);
+    let op_token = op_reg.as_ref().map(|r| r.token());
+    if let Some(tok) = op_token {
+        tok.checkpoint()?;
+    }
+
     let sftp = connect_to_sftp_with_keepalive(host, port, username, password)?;
     let normalized_root = remote_path.trim().replace('\\', "/");
     let stat = sftp
@@ -1745,6 +1775,9 @@ fn download_sftp_item_impl(
 
     if !is_dir {
         let total_bytes = stat.size;
+        let remote_mtime = stat
+            .mtime
+            .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
         let file_name = Path::new(&normalized_root)
             .file_name()
             .and_then(|n| n.to_str())
@@ -1758,26 +1791,33 @@ fn download_sftp_item_impl(
         let mut src = sftp
             .open(Path::new(&normalized_root))
             .map_err(|e| e.to_string())?;
-        let mut dst = fs::File::create(local).map_err(|e| e.to_string())?;
-        copy_stream_with_progress(&mut src, &mut dst, |chunk| {
-            bytes_done = bytes_done.saturating_add(chunk);
-            if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
-                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                    last_emit = Instant::now();
-                    emit_operation_progress(
-                        app_handle,
-                        OperationProgressPayload {
-                            operation_id: op_id.to_string(),
-                            bytes_done,
-                            bytes_total: total_bytes,
-                            items_done: 0,
-                            items_total: Some(1),
-                            current_item: file_name.clone(),
-                        },
-                    );
+        stream_reader_to_atomic_file(
+            &mut src,
+            local,
+            true,
+            remote_mtime,
+            "explr-tmp",
+            op_token,
+            |chunk| {
+                bytes_done = bytes_done.saturating_add(chunk);
+                if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        emit_operation_progress(
+                            app_handle,
+                            OperationProgressPayload {
+                                operation_id: op_id.to_string(),
+                                bytes_done,
+                                bytes_total: total_bytes,
+                                items_done: 0,
+                                items_total: Some(1),
+                                current_item: file_name.clone(),
+                            },
+                        );
+                    }
                 }
-            }
-        })?;
+            },
+        )?;
         if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
             emit_operation_progress(
                 app_handle,
@@ -1798,6 +1838,9 @@ fn download_sftp_item_impl(
         vec![(normalized_root, PathBuf::from(&local_path), 0)];
 
     while let Some((curr_remote, curr_local, depth)) = stack.pop() {
+        if let Some(tok) = op_token {
+            tok.checkpoint()?;
+        }
         if depth > MAX_COPY_DIR_DEPTH {
             return Err(format!(
                 "Maximum directory download recursion depth ({MAX_COPY_DIR_DEPTH}) exceeded at {curr_remote}"
@@ -1809,6 +1852,9 @@ fn download_sftp_item_impl(
         fs::create_dir_all(&curr_local).map_err(|e| e.to_string())?;
 
         for (entry_path, entry_stat) in entries {
+            if let Some(tok) = op_token {
+                tok.checkpoint()?;
+            }
             let Some(name_os) = entry_path.file_name() else {
                 continue;
             };
@@ -1841,27 +1887,37 @@ fn download_sftp_item_impl(
                 stack.push((entry_remote, child_local, depth + 1));
             } else if child_is_file {
                 let current_name = Some(name.to_string());
+                let child_mtime = entry_stat
+                    .mtime
+                    .and_then(|secs| UNIX_EPOCH.checked_add(Duration::from_secs(secs)));
                 let mut src = sftp.open(entry_remote_path).map_err(|e| e.to_string())?;
-                let mut dst = fs::File::create(&child_local).map_err(|e| e.to_string())?;
-                copy_stream_with_progress(&mut src, &mut dst, |chunk| {
-                    bytes_done = bytes_done.saturating_add(chunk);
-                    if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
-                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                            last_emit = Instant::now();
-                            emit_operation_progress(
-                                app_handle,
-                                OperationProgressPayload {
-                                    operation_id: op_id.to_string(),
-                                    bytes_done,
-                                    bytes_total: None,
-                                    items_done,
-                                    items_total: None,
-                                    current_item: current_name.clone(),
-                                },
-                            );
+                stream_reader_to_atomic_file(
+                    &mut src,
+                    &child_local,
+                    true,
+                    child_mtime,
+                    "explr-tmp",
+                    op_token,
+                    |chunk| {
+                        bytes_done = bytes_done.saturating_add(chunk);
+                        if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                                last_emit = Instant::now();
+                                emit_operation_progress(
+                                    app_handle,
+                                    OperationProgressPayload {
+                                        operation_id: op_id.to_string(),
+                                        bytes_done,
+                                        bytes_total: None,
+                                        items_done,
+                                        items_total: None,
+                                        current_item: current_name.clone(),
+                                    },
+                                );
+                            }
                         }
-                    }
-                })?;
+                    },
+                )?;
                 items_done = items_done.saturating_add(1);
                 if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
                     if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
@@ -1944,6 +2000,12 @@ fn upload_sftp_item_impl(
     app: Option<&tauri::AppHandle>,
     operation_id: Option<&str>,
 ) -> Result<String, String> {
+    let op_reg = OperationRegistration::register(operation_id);
+    let op_token = op_reg.as_ref().map(|r| r.token());
+    if let Some(tok) = op_token {
+        tok.checkpoint()?;
+    }
+
     let local_root = Path::new(&local_path);
     let meta = fs::symlink_metadata(local_root).map_err(|e| e.to_string())?;
     let is_dir = is_directory.unwrap_or_else(|| meta.is_dir());
@@ -1963,25 +2025,31 @@ fn upload_sftp_item_impl(
         let mut dst = sftp
             .create(Path::new(&remote_path))
             .map_err(|e| e.to_string())?;
-        copy_stream_with_progress(&mut src, &mut dst, |chunk| {
-            bytes_done = bytes_done.saturating_add(chunk);
-            if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
-                if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                    last_emit = Instant::now();
-                    emit_operation_progress(
-                        app_handle,
-                        OperationProgressPayload {
-                            operation_id: op_id.to_string(),
-                            bytes_done,
-                            bytes_total: total_bytes,
-                            items_done: 0,
-                            items_total: Some(1),
-                            current_item: file_name.clone(),
-                        },
-                    );
+        let stream_res =
+            copy_stream_with_progress_controlled(&mut src, &mut dst, op_token, |chunk| {
+                bytes_done = bytes_done.saturating_add(chunk);
+                if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                    if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                        last_emit = Instant::now();
+                        emit_operation_progress(
+                            app_handle,
+                            OperationProgressPayload {
+                                operation_id: op_id.to_string(),
+                                bytes_done,
+                                bytes_total: total_bytes,
+                                items_done: 0,
+                                items_total: Some(1),
+                                current_item: file_name.clone(),
+                            },
+                        );
+                    }
                 }
-            }
-        })?;
+            });
+        drop(dst);
+        if let Err(err) = stream_res {
+            let _ = sftp.unlink(Path::new(&remote_path));
+            return Err(err);
+        }
         if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
             emit_operation_progress(
                 app_handle,
@@ -2002,6 +2070,9 @@ fn upload_sftp_item_impl(
         vec![(local_root.to_path_buf(), remote_path.clone(), 0)];
 
     while let Some((curr_local, curr_remote, depth)) = stack.pop() {
+        if let Some(tok) = op_token {
+            tok.checkpoint()?;
+        }
         if depth > MAX_COPY_DIR_DEPTH {
             return Err(format!(
                 "Maximum directory upload recursion depth ({MAX_COPY_DIR_DEPTH}) exceeded at {}",
@@ -2015,6 +2086,9 @@ fn upload_sftp_item_impl(
         }
 
         for entry_res in entries {
+            if let Some(tok) = op_token {
+                tok.checkpoint()?;
+            }
             let entry = entry_res.map_err(|e| e.to_string())?;
             let entry_meta = fs::symlink_metadata(entry.path()).map_err(|e| e.to_string())?;
             if entry_meta.file_type().is_symlink() {
@@ -2033,25 +2107,31 @@ fn upload_sftp_item_impl(
                 let mut dst = sftp
                     .create(Path::new(&child_remote))
                     .map_err(|e| e.to_string())?;
-                copy_stream_with_progress(&mut src, &mut dst, |chunk| {
-                    bytes_done = bytes_done.saturating_add(chunk);
-                    if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
-                        if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
-                            last_emit = Instant::now();
-                            emit_operation_progress(
-                                app_handle,
-                                OperationProgressPayload {
-                                    operation_id: op_id.to_string(),
-                                    bytes_done,
-                                    bytes_total: None,
-                                    items_done,
-                                    items_total: None,
-                                    current_item: current_name.clone(),
-                                },
-                            );
+                let stream_res =
+                    copy_stream_with_progress_controlled(&mut src, &mut dst, op_token, |chunk| {
+                        bytes_done = bytes_done.saturating_add(chunk);
+                        if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
+                            if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {
+                                last_emit = Instant::now();
+                                emit_operation_progress(
+                                    app_handle,
+                                    OperationProgressPayload {
+                                        operation_id: op_id.to_string(),
+                                        bytes_done,
+                                        bytes_total: None,
+                                        items_done,
+                                        items_total: None,
+                                        current_item: current_name.clone(),
+                                    },
+                                );
+                            }
                         }
-                    }
-                })?;
+                    });
+                drop(dst);
+                if let Err(err) = stream_res {
+                    let _ = sftp.unlink(Path::new(&child_remote));
+                    return Err(err);
+                }
                 items_done = items_done.saturating_add(1);
                 if let (Some(app_handle), Some(op_id)) = (app, operation_id) {
                     if last_emit.elapsed() >= PROGRESS_EMIT_INTERVAL {

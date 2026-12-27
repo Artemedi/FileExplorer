@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import FileIcon from './FileIcon';
 import { formatFileSize, formatDate, getFileType } from '../../utils/formatters';
 import { getDirectoryPath, getFileName } from '../../utils/pathUtils';
+import { isArchivePath } from '../../utils/archivePaths';
 import { computeDirectoryBreakdown, getModifiedModeDisplayName } from '../../utils/fileGrouping';
 import { useTranslation } from '../../i18n';
 import './detailsPanel.css';
@@ -32,7 +33,7 @@ const DetailsPanel = ({
     const selectedDirPath = isSelectedDirectory ? item?.path || '' : '';
 
     useEffect(() => {
-        if (!selectedDirPath || selectedDirPath.startsWith('sftp:')) {
+        if (!selectedDirPath || selectedDirPath.startsWith('sftp:') || isArchivePath(selectedDirPath)) {
             setDirStats(null);
             setIsCalculatingSize(false);
             return undefined;

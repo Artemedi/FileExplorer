@@ -9,11 +9,11 @@ mod search_engine;
 mod state;
 
 use crate::commands::{
-    clipboard_commands, command_exec_commands, file_system_operation_commands, hash_commands,
-    meta_data_commands, permission_commands, preview_commands, search_engine_commands,
-    settings_commands, sftp_file_system_operation_commands, ssh_commands,
-    system_integration_commands, template_commands, terminal_window_commands,
-    volume_operations_commands, watcher_commands,
+    archive_commands, clipboard_commands, command_exec_commands, file_lockers,
+    file_system_operation_commands, hash_commands, meta_data_commands, operations_control,
+    permission_commands, preview_commands, search_engine_commands, settings_commands,
+    sftp_file_system_operation_commands, ssh_commands, system_integration_commands,
+    template_commands, terminal_window_commands, volume_operations_commands, watcher_commands,
 };
 use std::path::{Component, Path, PathBuf};
 use tauri::ipc::Invoke;
@@ -24,6 +24,7 @@ fn all_commands() -> fn(Invoke) -> bool {
         // Filesystem commands
         file_system_operation_commands::open_file,
         file_system_operation_commands::open_directory,
+        file_system_operation_commands::get_directory_child_counts,
         file_system_operation_commands::open_in_default_app,
         file_system_operation_commands::open_with_dialog,
         file_system_operation_commands::read_text_file_window,
@@ -32,10 +33,16 @@ fn all_commands() -> fn(Invoke) -> bool {
         file_system_operation_commands::create_file,
         file_system_operation_commands::create_directory,
         file_system_operation_commands::rename,
+        file_system_operation_commands::bulk_rename_items,
         file_system_operation_commands::move_to_trash,
+        file_system_operation_commands::move_items_to_trash,
         file_system_operation_commands::copy_file_or_dir,
         file_system_operation_commands::zip,
         file_system_operation_commands::unzip,
+        // Archive virtual FS commands
+        archive_commands::list_archive_directory,
+        archive_commands::read_archive_text_window,
+        archive_commands::extract_archive_entries,
         // Command execution commands
         command_exec_commands::execute_command,
         command_exec_commands::execute_command_improved,
@@ -157,6 +164,9 @@ fn all_commands() -> fn(Invoke) -> bool {
         clipboard_commands::clipboard_get_files,
         clipboard_commands::clipboard_paste_virtual_files,
         clipboard_commands::clipboard_sequence_number,
+        // Operation control & file locker commands
+        operations_control::control_operation,
+        file_lockers::get_file_lockers,
     ]
 }
 

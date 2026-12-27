@@ -60,7 +60,7 @@ export const getFileIconType = (filename) => {
     }
 
     // Archive files
-    const archiveExtensions = ['zip', 'rar', '7z', 'tar', 'gz', 'bz2'];
+    const archiveExtensions = ['zip', 'rar', '7z', 'tar', 'gz', 'tgz', 'zst', 'tzst', 'bz2', 'xz', 'txz'];
     if (archiveExtensions.includes(extension)) {
         return 'archive';
     }

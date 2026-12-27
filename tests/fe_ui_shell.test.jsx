@@ -465,7 +465,7 @@ describe('w4-ui-shell: BUG-024, BUG-034, BUG-065, BUG-085', () => {
 
         fireEvent.click(upBtn);
         await waitFor(() => {
-            expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: 'C:\\Users' });
+            expect(mockInvoke).toHaveBeenCalledWith('open_directory', { path: 'C:\\Users', skipChildCounts: true });
         });
     });
 });

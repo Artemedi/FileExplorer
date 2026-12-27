@@ -32,14 +32,13 @@
 }
 
 .file-item.focused {
-    /* Just use a slightly different background - very subtle */
     background-color: var(--surface-hover);
-    /* No border at all - purely background-based indication */
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent);
 }
 
 .file-item.focused.selected {
     background-color: var(--accent-surface);
-    /* Keep the accent background when both focused and selected */
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent);
 }
 
 /* Cut state - files marked for moving */
@@ -139,6 +138,11 @@
     border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
 }
 
+.file-item.view-mode-grid.focused .file-item-grid,
+.file-item.view-mode-grid.focused.selected .file-item-grid {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 65%, transparent), var(--shadow-md);
+}
+
 .file-item.view-mode-grid.selected .file-name,
 .file-item.view-mode-grid.focused .file-name {
     display: block;
@@ -195,6 +199,7 @@
 .file-item.view-mode-list .file-info {
     font-size: var(--font-size-xs);
     color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
 }
 
 /* Details view */
@@ -235,6 +240,7 @@
 .file-item.view-mode-details .column-size {
     width: 100px;
     color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
 }
 
 .file-item.view-mode-details .column-type {
@@ -245,6 +251,7 @@
 .file-item.view-mode-details .column-modified {
     width: 150px;
     color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
 }
 
 /* Rename input */
@@ -352,5 +359,11 @@
 
     .file-item.view-mode-details .column-size {
         width: 70px;
+    }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .file-item {
+        transition: none;
     }
 }

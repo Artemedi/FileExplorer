@@ -4,9 +4,16 @@ import { listen } from '@tauri-apps/api/event';
 import { useHistory } from './HistoryProvider';
 import { useSettings } from './SettingsProvider';
 import { useSftp } from './SftpProvider';
+import { useUndo } from './UndoProvider';
 import { getDirectoryPath, getFileName, normalizePath, isPathOrDescendant } from '../utils/pathUtils';
+import { isArchivePath, parseArchivePath, buildArchivePath, isBrowsableArchiveFile } from '../utils/archivePaths';
 import { formatErrorMessage } from '../utils/formatters';
 import { showError } from '../utils/NotificationSystem';
+import {
+    isFileSharingViolationError,
+    isWindowsPlatform,
+    openFileLockersModal,
+} from '../utils/fileLockUtils';
 
 // Create file system context
 export const FileSystemContext = createContext(null);
@@ -49,6 +56,7 @@ export default function FileSystemProvider({ children }) {
         renameSftpItem,
         downloadAndOpenSftpFile
     } = useSftp();
+    const { pushUndo } = useUndo();
 
     // Derive filtered directory data without triggering extra IPC reloads
     const currentDirData = useMemo(() => {
@@ -113,6 +121,49 @@ export default function FileSystemProvider({ children }) {
         setError(null);
 
         try {
+            // Check if it's a virtual archive path
+            if (isArchivePath(path)) {
+                const parsed = parseArchivePath(path);
+                if (!parsed) {
+                    throw new Error(`Invalid archive path: ${path}`);
+                }
+                const timeoutPromise = new Promise((_, reject) => {
+                    timeoutId = setTimeout(
+                        () => reject(new Error(`Archive loading timed out: ${path}`)),
+                        10000
+                    );
+                });
+                const loadPromise = invoke('list_archive_directory', {
+                    archivePath: parsed.archivePath,
+                    innerPath: parsed.innerPath,
+                });
+                const dirContent = await Promise.race([loadPromise, timeoutPromise]);
+                if (!isCurrent()) {
+                    return false;
+                }
+                if (!dirContent) {
+                    throw new Error(`Empty response from list_archive_directory: ${path}`);
+                }
+                const dirData = JSON.parse(dirContent);
+                if (!isCurrent()) {
+                    return false;
+                }
+                const isNewPath = lastLoadedPathRef.current !== path;
+                setRawDirData(dirData);
+                lastLoadedPathRef.current = path;
+                if (isNewPath) {
+                    setSelectedItems([]);
+                    setFocusedItem(null);
+                }
+                navigateTo(path);
+                options.onCommit?.(dirData);
+                if (watchedPathRef.current) {
+                    watchedPathRef.current = null;
+                    invoke('unwatch_directory').catch(() => {});
+                }
+                return true;
+            }
+
             // Check if it's an SFTP path
             if (isSftpPath(path)) {
                 console.log(`Loading SFTP directory: ${path}`);
@@ -149,7 +200,7 @@ export default function FileSystemProvider({ children }) {
                 );
             });
 
-            const loadPromise = invoke('open_directory', { path });
+            const loadPromise = invoke('open_directory', { path, skipChildCounts: true });
             const dirContent = await Promise.race([loadPromise, timeoutPromise]);
 
             if (!isCurrent()) {
@@ -184,6 +235,38 @@ export default function FileSystemProvider({ children }) {
             invoke('watch_directory', { path }).catch((err) => {
                 console.warn(`Failed to watch directory: ${path}`, err);
             });
+            if (Array.isArray(dirData.directories) && dirData.directories.length > 0) {
+                const dirPaths = dirData.directories.map((d) => d?.path).filter(Boolean);
+                if (dirPaths.length > 0) {
+                    Promise.resolve(invoke('get_directory_child_counts', { paths: dirPaths }))
+                        .then((counts) => {
+                            if (!isCurrent() || lastLoadedPathRef.current !== path) return;
+                            if (!counts || typeof counts !== 'object') return;
+                            setRawDirData((prev) => {
+                                if (!prev || !Array.isArray(prev.directories)) return prev;
+                                let changed = false;
+                                const nextDirectories = prev.directories.map((dir) => {
+                                    if (dir && Object.prototype.hasOwnProperty.call(counts, dir.path)) {
+                                        const pair = counts[dir.path];
+                                        if (Array.isArray(pair) && pair.length >= 2) {
+                                            const [sub_file_count, sub_dir_count] = pair;
+                                            if (
+                                                dir.sub_file_count !== sub_file_count ||
+                                                dir.sub_dir_count !== sub_dir_count
+                                            ) {
+                                                changed = true;
+                                                return { ...dir, sub_file_count, sub_dir_count };
+                                            }
+                                        }
+                                    }
+                                    return dir;
+                                });
+                                return changed ? { ...prev, directories: nextDirectories } : prev;
+                            });
+                        })
+                        .catch(() => null);
+                }
+            }
             console.log(`Successfully loaded directory: ${path}`);
             return true;
         } catch (err) {
@@ -253,7 +336,7 @@ export default function FileSystemProvider({ children }) {
                 if (!isCurrent()) return null;
                 console.log(`Checking if path is accessible: ${path}`);
                 try {
-                    const result = await invoke('open_directory', { path });
+                    const result = await invoke('open_directory', { path, skipChildCounts: true });
                     if (!isCurrent()) return null;
                     if (result) {
                         console.log(`Successfully found accessible path: ${path}`);
@@ -383,7 +466,7 @@ export default function FileSystemProvider({ children }) {
                     }
                     debounceTimer = setTimeout(() => {
                         const targetPath = currentPathRef.current;
-                        if (targetPath && !isSftpPathRef.current(targetPath)) {
+                        if (targetPath && !isSftpPathRef.current(targetPath) && !isArchivePath(targetPath)) {
                             console.log(`Auto-refreshing directory after fs-change: ${targetPath}`);
                             loadDirectoryRef.current(targetPath, { silent: true });
                         }
@@ -415,13 +498,36 @@ export default function FileSystemProvider({ children }) {
         };
     }, []);
 
-    // Open a file - enhanced with SFTP support
+    // Refresh active directory automatically when an Undo operation completes
+    useEffect(() => {
+        const handleUndoCompleted = () => {
+            const targetPath = currentPathRef.current;
+            if (targetPath) {
+                loadDirectoryRef.current(targetPath, { silent: true });
+            }
+        };
+        window.addEventListener('explr-undo-completed', handleUndoCompleted);
+        return () => window.removeEventListener('explr-undo-completed', handleUndoCompleted);
+    }, []);
+
+    // Open a file - enhanced with virtual archive & SFTP support
     const openFile = useCallback(async (filePath) => {
         setError(null);
 
         try {
-            if (isSftpPath(filePath)) {
+            if (isArchivePath(filePath)) {
+                document.dispatchEvent(new CustomEvent('open-text-editor', {
+                    detail: {
+                        item: {
+                            name: getFileName(filePath) || filePath,
+                            path: filePath,
+                        },
+                    },
+                }));
+            } else if (isSftpPath(filePath)) {
                 await downloadAndOpenSftpFile(filePath);
+            } else if (isBrowsableArchiveFile(getFileName(filePath))) {
+                await loadDirectory(buildArchivePath(filePath, ''));
             } else {
                 await invoke('open_in_default_app', { path: filePath });
             }
@@ -431,7 +537,7 @@ export default function FileSystemProvider({ children }) {
             setError(`Failed to open file: ${msg}`);
             showError(`Failed to open file: ${msg}`);
         }
-    }, [isSftpPath, downloadAndOpenSftpFile]);
+    }, [isSftpPath, downloadAndOpenSftpFile, loadDirectory]);
 
     // Create a new file - enhanced with SFTP support
     const createFile = useCallback(async (folderPath, fileName) => {
@@ -509,12 +615,30 @@ export default function FileSystemProvider({ children }) {
                 const pathParts = newPath.split('/');
                 const newName = pathParts[pathParts.length - 1];
                 const success = await renameSftpItem(oldPath, newName);
-                if (success && currentPath) {
-                    await loadDirectory(currentPath);
+                if (success) {
+                    if (oldPath !== newPath) {
+                        pushUndo({
+                            type: 'single_rename',
+                            oldPath,
+                            newPath,
+                            isSftp: true,
+                        });
+                    }
+                    if (currentPath) {
+                        await loadDirectory(currentPath);
+                    }
                 }
                 return success;
             } else {
                 await invoke('rename', { oldPath, newPath });
+                if (oldPath !== newPath) {
+                    pushUndo({
+                        type: 'single_rename',
+                        oldPath,
+                        newPath,
+                        isSftp: false,
+                    });
+                }
                 const dirPath = getDirectoryPath(oldPath);
                 if (currentPath && isSameDirectoryPath(dirPath, currentPath)) {
                     await loadDirectory(currentPath);
@@ -527,6 +651,13 @@ export default function FileSystemProvider({ children }) {
             console.error(`Failed to rename item: ${oldPath}`, err);
             const msg = formatErrorMessage(err);
             setError(`Failed to rename item: ${msg}`);
+            if (!isSftpPath(oldPath) && isWindowsPlatform(oldPath) && isFileSharingViolationError(err)) {
+                openFileLockersModal({
+                    paths: [oldPath],
+                    errorContext: msg,
+                    onRetry: () => renameItem(oldPath, newPath),
+                });
+            }
             throw new Error(msg);
         } finally {
             setIsLoading(false);
@@ -569,6 +700,13 @@ export default function FileSystemProvider({ children }) {
             const msg = formatErrorMessage(err);
             setError(`Failed to move item to trash: ${msg}`);
             showError(`Failed to move item to trash: ${msg}`);
+            if (!isSftpPath(path) && isWindowsPlatform(path) && isFileSharingViolationError(err)) {
+                openFileLockersModal({
+                    paths: [path],
+                    errorContext: msg,
+                    onRetry: () => moveToTrash(path),
+                });
+            }
             return false;
         } finally {
             if (!skipReload) {

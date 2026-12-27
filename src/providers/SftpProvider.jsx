@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { showConfirm, showError, showPasswordPrompt, showSuccess } from '../utils/NotificationSystem';
 import { parseSudoFindOutput } from '../utils/sftpSudoParser';
 import { clientLogger } from '../utils/clientLogger';
+import { isOperationCancelledError } from '../utils/fileLockUtils';
 import { useOperations } from './OperationsProvider';
 
 const SFTP_CONNECTIONS_STORAGE_KEY = 'fileExplorerSftpConnections';
@@ -181,7 +182,7 @@ export default function SftpProvider({ children }) {
     const [sftpConnections, setSftpConnections] = useState([]);
     const [currentSftpConnection, setCurrentSftpConnection] = useState(null);
     const [currentSftpPath, setCurrentSftpPath] = useState(null);
-    const { startOperation, finishOperation } = useOperations();
+    const { startOperation, finishOperation, runQueuedOrImmediate } = useOperations();
     const connectionCache = useRef(new Map());
     const sudoPasswordCacheRef = useRef(new Map());
     const pendingMigrationRef = useRef(Promise.resolve());
@@ -1042,7 +1043,9 @@ export default function SftpProvider({ children }) {
                 ...(typeof isDirectory === 'boolean' ? { isDirectory } : {}),
                 ...(opId ? { operationId: opId } : {})
             };
-            await invokeSftp('download_sftp_item', sourceParsed.connection, payload);
+            await runQueuedOrImmediate(opId, () =>
+                invokeSftp('download_sftp_item', sourceParsed.connection, payload)
+            );
             finishOperation(opId, 'done');
             clientLogger.info('sftp.download', `Downloaded ${sourceParsed.remotePath} -> ${localPath}`);
             showSuccess('Item copied from SFTP successfully');
@@ -1077,6 +1080,10 @@ export default function SftpProvider({ children }) {
                     return false;
                 }
             }
+            if (isOperationCancelledError(error)) {
+                finishOperation(opId, 'cancelled');
+                return false;
+            }
             const errMsg = getErrorMessage(error);
             finishOperation(opId, 'error', errMsg);
             console.error('Failed to download SFTP item:', errMsg);
@@ -1084,7 +1091,7 @@ export default function SftpProvider({ children }) {
             showError(`Failed to copy item from SFTP: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword, startOperation, finishOperation]);
+    }, [parseSftpPath, invokeSftp, isPermissionDeniedError, executeWithSudoPassword, startOperation, finishOperation, runQueuedOrImmediate]);
 
     const uploadSftpItem = useCallback(async (localPath, sftpPath, isDirectory) => {
         const targetParsed = parseSftpPath(sftpPath);
@@ -1104,18 +1111,24 @@ export default function SftpProvider({ children }) {
                 ...(typeof isDirectory === 'boolean' ? { isDirectory } : {}),
                 ...(opId ? { operationId: opId } : {})
             };
-            await invokeSftp('upload_sftp_item', targetParsed.connection, payload);
+            await runQueuedOrImmediate(opId, () =>
+                invokeSftp('upload_sftp_item', targetParsed.connection, payload)
+            );
             finishOperation(opId, 'done');
             showSuccess('Item uploaded to SFTP successfully');
             return true;
         } catch (error) {
+            if (isOperationCancelledError(error)) {
+                finishOperation(opId, 'cancelled');
+                return false;
+            }
             const errMsg = getErrorMessage(error);
             finishOperation(opId, 'error', errMsg);
             console.error('Failed to upload item to SFTP:', errMsg);
             showError(`Failed to copy item to SFTP: ${errMsg}`);
             return false;
         }
-    }, [parseSftpPath, invokeSftp, startOperation, finishOperation]);
+    }, [parseSftpPath, invokeSftp, startOperation, finishOperation, runQueuedOrImmediate]);
 
     const moveSftpItem = useCallback(async (sftpPath, targetPath, isDirectory) => {
         const sourceParsed = parseSftpPath(sftpPath);

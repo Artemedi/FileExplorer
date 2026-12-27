@@ -4,6 +4,7 @@ import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useSftp } from '../../providers/SftpProvider';
 import { useTranslation } from '../../i18n';
 import { getDirectoryPath, isRootPath, getSftpParentRemotePath } from '../../utils/pathUtils';
+import { isArchivePath, getArchiveParentPath } from '../../utils/archivePaths';
 import { showSuccess, showError } from '../../utils/NotificationSystem';
 import './navigationButtons.css';
 
@@ -19,6 +20,10 @@ const NavigationButtons = () => {
 
     const parentPath = useMemo(() => {
         if (!currentPath) return null;
+
+        if (isArchivePath(currentPath)) {
+            return getArchiveParentPath(currentPath);
+        }
 
         if (isSftpPath(currentPath)) {
             const parsed = parseSftpPath(currentPath);

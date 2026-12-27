@@ -5,9 +5,19 @@ import { useHistory } from './HistoryProvider';
 import { useSftp } from './SftpProvider';
 import { useSettings } from './SettingsProvider';
 import { useOperations } from './OperationsProvider';
-import { getDirectoryPath, getFileName, joinPath, normalizePath, isRootPath, isPathOrDescendant } from '../utils/pathUtils';
+import { useUndo } from './UndoProvider';
+import { useTranslation } from '../i18n';
+import { getDirectoryPath, getFileName, joinPath, normalizePath, isRootPath, isPathOrDescendant, disambiguateCopyEntryName } from '../utils/pathUtils';
+import { isArchivePath, parseArchivePath, buildArchivePath, isBrowsableArchiveFile } from '../utils/archivePaths';
+import { formatErrorMessage } from '../utils/formatters';
 import { showNotification, showError, showSuccess, showConfirm } from '../utils/NotificationSystem';
 import { requestConflictResolution } from '../utils/conflictResolver';
+import {
+    isFileSharingViolationError,
+    isOperationCancelledError,
+    isWindowsPlatform,
+    openFileLockersModal,
+} from '../utils/fileLockUtils';
 
 export const ContextMenuContext = createContext(null);
 
@@ -22,7 +32,7 @@ const isSameDirectoryPath = (a, b) => {
     return false;
 };
 
-export default function ContextMenuProvider({ children }) {
+export default function ContextMenuProvider({ children, resolveConflict = null }) {
     const [isOpen, setIsOpen] = useState(false);
     const [position, setPosition] = useState({ x: 0, y: 0 });
     const [target, setTarget] = useState(null);
@@ -36,7 +46,9 @@ export default function ContextMenuProvider({ children }) {
     const { currentPath } = useHistory();
     const { isSftpPath, parseSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, downloadAndOpenSftpFile } = useSftp();
     const { settings } = useSettings();
-    const { startOperation, updateOperation, finishOperation } = useOperations();
+    const { startOperation, updateOperation, finishOperation, runQueuedOrImmediate } = useOperations();
+    const { canUndo, isUndoing, pushUndo, performUndo } = useUndo();
+    const { t } = useTranslation();
 
     // Check if item is in favorites
     const isInFavorites = useCallback((item) => {
@@ -222,12 +234,16 @@ export default function ContextMenuProvider({ children }) {
     }, [refreshSystemClipboard]);
 
     const writeClipboardItems = useCallback(async (items, isCut) => {
+        if (isCut && (items || []).some((item) => item?.path && isArchivePath(item.path))) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
+            return;
+        }
         const operation = isCut ? 'cut' : 'copy';
         setClipboard({ items, operation });
         const itemPaths = (items || []).map(item => item.path).filter(Boolean);
         if (itemPaths.length === 0) return;
 
-        const allLocal = itemPaths.every(p => !isSftpPath(p));
+        const allLocal = itemPaths.every(p => !isSftpPath(p) && !isArchivePath(p));
         if (allLocal) {
             try {
                 const seq = await invoke('clipboard_set_files', { paths: itemPaths, cut: isCut });
@@ -239,13 +255,16 @@ export default function ContextMenuProvider({ children }) {
             }
         }
 
-        lastOurSequenceRef.current = null;
+        const currentSeq = await invoke('clipboard_sequence_number').catch(() => null);
+        lastOurSequenceRef.current = typeof currentSeq === 'number' ? currentSeq : null;
         try {
-            await navigator.clipboard.writeText(itemPaths.join('\n'));
+            if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
+                await navigator.clipboard.writeText(itemPaths.join('\n'));
+            }
         } catch (err) {
             console.warn('Failed to copy to system clipboard:', err);
         }
-    }, [isSftpPath]);
+    }, [isSftpPath, t]);
 
     // Copy items to clipboard
     const copyToClipboard = useCallback(
@@ -309,10 +328,14 @@ export default function ContextMenuProvider({ children }) {
         return joinPath(basePath, uniqueName);
     }, [currentDirData, currentPath, isSftpPath]);
 
-    // Paste items from clipboard - enhanced with SFTP support and target directory support
+    // Paste items from clipboard - enhanced with SFTP & virtual archive support
     const pasteFromClipboard = useCallback(async (targetDirectory = null) => {
         const destRoot = (typeof targetDirectory === 'string' && targetDirectory) ? targetDirectory : currentPath;
         if (!destRoot) return;
+        if (isArchivePath(destRoot)) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
+            return;
+        }
 
         let activeItems = clipboard.items || [];
         let activeOperation = clipboard.operation;
@@ -351,11 +374,93 @@ export default function ContextMenuProvider({ children }) {
                 showError('Pasting virtual RDP/clipboard files directly to SFTP is not supported yet — paste to a local folder first.');
                 return;
             }
-            const virtualCount = Array.isArray(virtualClipboardInfo.virtual_names) && virtualClipboardInfo.virtual_names.length > 0
-                ? virtualClipboardInfo.virtual_names.length
-                : 1;
-            const opTitle = virtualCount === 1 && virtualClipboardInfo.virtual_names?.[0]
-                ? virtualClipboardInfo.virtual_names[0]
+            const rawVirtualNames = Array.isArray(virtualClipboardInfo.virtual_names)
+                ? virtualClipboardInfo.virtual_names
+                : [];
+            const topVirtualNames = [];
+            const seenTopLower = new Set();
+            for (const vName of rawVirtualNames) {
+                const topSeg = String(vName || '').split(/[\\/]/).filter(Boolean)[0];
+                if (topSeg) {
+                    const low = topSeg.toLowerCase();
+                    if (!seenTopLower.has(low)) {
+                        seenTopLower.add(low);
+                        topVirtualNames.push(topSeg);
+                    }
+                }
+            }
+
+            let conflictMode = null;
+            if (topVirtualNames.length > 0) {
+                let dirEntries = [];
+                if (currentDirData && isSameDirectoryPath(destRoot, currentPath)) {
+                    dirEntries = [
+                        ...(currentDirData.directories || []),
+                        ...(currentDirData.files || []),
+                    ];
+                } else {
+                    try {
+                        const rawDir = await invoke('open_directory', { path: destRoot });
+                        const parsedDir = rawDir ? JSON.parse(rawDir) : null;
+                        if (parsedDir) {
+                            dirEntries = [
+                                ...(parsedDir.directories || []),
+                                ...(parsedDir.files || []),
+                            ];
+                        }
+                    } catch {
+                        dirEntries = [];
+                    }
+                }
+
+                const existingLower = new Set(
+                    dirEntries
+                        .map((entry) => String(entry?.name || '').toLowerCase())
+                        .filter(Boolean)
+                );
+                const collidingNames = topVirtualNames.filter((name) =>
+                    existingLower.has(name.toLowerCase())
+                );
+
+                if (collidingNames.length > 0) {
+                    const firstCollision = collidingNames[0];
+                    const conflictResolverFn =
+                        typeof resolveConflict === 'function'
+                            ? resolveConflict
+                            : requestConflictResolution;
+                    const resolution = await conflictResolverFn({
+                        itemName: firstCollision,
+                        sourcePath: `clipboard:${firstCollision}`,
+                        destPath: joinPath(destRoot, firstCollision),
+                        isSameLocation: false,
+                    });
+                    const action =
+                        typeof resolution === 'string' ? resolution : resolution?.action;
+
+                    if (action === 'replace' || action === 'overwrite') {
+                        conflictMode = 'overwrite';
+                    } else if (action === 'skip') {
+                        if (topVirtualNames.length === collidingNames.length) {
+                            return;
+                        }
+                        conflictMode = 'skip';
+                    } else if (action === 'rename_original') {
+                        const origNewName = (resolution?.customName || '').trim();
+                        if (!origNewName) return;
+                        await invoke('rename', {
+                            oldPath: joinPath(destRoot, firstCollision),
+                            newPath: joinPath(destRoot, origNewName),
+                        });
+                        conflictMode = 'keep_both';
+                    } else {
+                        conflictMode = 'keep_both';
+                    }
+                }
+            }
+
+            const virtualCount = rawVirtualNames.length > 0 ? rawVirtualNames.length : 1;
+            const opTitle = virtualCount === 1 && rawVirtualNames[0]
+                ? rawVirtualNames[0]
                 : `RDP / Clipboard (${virtualCount})`;
             const opId = startOperation({
                 kind: 'copy',
@@ -363,33 +468,150 @@ export default function ContextMenuProvider({ children }) {
                 subtitle: destRoot,
                 itemsTotal: virtualCount,
             });
-            setIsProcessing(true);
             try {
-                const pastedPaths = await invoke('clipboard_paste_virtual_files', {
-                    destinationDir: destRoot,
-                    operationId: opId,
-                });
+                const pastedPaths = await runQueuedOrImmediate(opId, () =>
+                    invoke('clipboard_paste_virtual_files', {
+                        destinationDir: destRoot,
+                        operationId: opId,
+                        ...(conflictMode ? { conflictMode } : {}),
+                    })
+                );
                 const pastedCount = Array.isArray(pastedPaths) ? pastedPaths.length : virtualCount;
                 finishOperation(opId, 'completed');
-                showSuccess(`Pasted ${pastedCount} item(s) from clipboard`);
-                if (destRoot === currentPath) {
+                if (conflictMode !== 'overwrite' && Array.isArray(pastedPaths) && pastedPaths.length > 0) {
+                    pushUndo({
+                        type: 'copy',
+                        createdPaths: pastedPaths,
+                    });
+                }
+                if (pastedCount > 0) {
+                    showSuccess(`Pasted ${pastedCount} item(s) from clipboard`);
+                }
+                if (isSameDirectoryPath(destRoot, currentPath)) {
                     await loadDirectory(currentPath);
                 }
             } catch (error) {
-                const errMsg = error?.message || String(error);
-                finishOperation(opId, 'error', errMsg);
-                showError(`Failed to paste from RDP/system clipboard: ${errMsg}`);
-            } finally {
-                setIsProcessing(false);
+                if (isOperationCancelledError(error)) {
+                    finishOperation(opId, 'cancelled');
+                } else {
+                    const errMsg = error?.message || String(error);
+                    finishOperation(opId, 'error', errMsg);
+                    showError(`Failed to paste from RDP/system clipboard: ${errMsg}`);
+                }
             }
             return;
         }
 
         if (!activeItems.length) return;
 
-        setIsProcessing(true);
+        // Handle virtual archive clipboard entries by extracting into destRoot
+        const archiveClipboardItems = activeItems.filter((item) => item?.path && isArchivePath(item.path));
+        if (archiveClipboardItems.length > 0) {
+            if (isSftpPath(destRoot)) {
+                showError('Extracting archive entries directly to SFTP is not supported — paste to a local folder first.');
+                return;
+            }
+            const byArchive = new Map();
+            for (const item of archiveClipboardItems) {
+                const parsed = parseArchivePath(item.path);
+                if (!parsed || !parsed.innerPath) continue;
+                if (!byArchive.has(parsed.archivePath)) {
+                    byArchive.set(parsed.archivePath, []);
+                }
+                byArchive.get(parsed.archivePath).push({ item, innerPath: parsed.innerPath });
+            }
+
+            try {
+                let extractedGroups = 0;
+                for (const [archivePath, entries] of byArchive.entries()) {
+                    const entryPaths = entries.map((e) => e.innerPath);
+                    const opId = startOperation({
+                        kind: 'archive',
+                        title: entries.length === 1
+                            ? (entries[0].item.name || getFileName(entries[0].item.path))
+                            : `${entries.length} ${t('common.items', 'items')}`,
+                        subtitle: `→ ${destRoot}`,
+                        itemsTotal: entries.length,
+                    });
+                    try {
+                        await runQueuedOrImmediate(opId, () =>
+                            invoke('extract_archive_entries', {
+                                archivePath,
+                                entryPaths,
+                                destinationDir: destRoot,
+                                overwrite: false,
+                                ...(opId ? { operationId: opId } : {}),
+                            })
+                        );
+                        finishOperation(opId, 'done');
+                        extractedGroups += entries.length;
+                    } catch (extErr) {
+                        if (isOperationCancelledError(extErr)) {
+                            finishOperation(opId, 'cancelled');
+                            continue;
+                        }
+                        finishOperation(opId, 'error', extErr?.message || extErr);
+                        throw extErr;
+                    }
+                }
+                if (extractedGroups > 0) {
+                    showSuccess(`Extracted ${extractedGroups} item(s)`);
+                    if (currentPath && isSameDirectoryPath(destRoot, currentPath)) {
+                        await loadDirectory(currentPath);
+                    }
+                }
+            } catch (err) {
+                console.error('Archive paste extraction failed:', err);
+                showError(`Failed to extract archive items: ${err?.message || err}`);
+            }
+            return;
+        }
+
         const remainingCutItems = [];
+        const movedLocalPairs = [];
+        const createdLocalCopies = [];
         let anySucceeded = false;
+
+        // Snapshot pre-existing entries in local destRoot once so copy disambiguation & Undo tracking
+        // always match the actual created path and never record a pre-existing bystander file.
+        const preExistingLowerNames = new Set();
+        const claimedLowerNames = new Set();
+        const existingDirLowerNames = new Set();
+        const existingFileLowerNames = new Set();
+        if (activeOperation !== 'cut' && !isSftpPath(destRoot)) {
+            let initialDirData = null;
+            try {
+                const dirJson = await invoke('open_directory', { path: destRoot });
+                initialDirData = dirJson ? JSON.parse(dirJson) : null;
+            } catch {
+                initialDirData = isSameDirectoryPath(destRoot, currentPath) ? currentDirData : null;
+            }
+            if (
+                (!initialDirData ||
+                    (!(initialDirData.directories || []).length &&
+                        !(initialDirData.files || []).length)) &&
+                isSameDirectoryPath(destRoot, currentPath) &&
+                currentDirData
+            ) {
+                initialDirData = currentDirData;
+            }
+            for (const dir of initialDirData?.directories || []) {
+                if (dir?.name) {
+                    const low = dir.name.toLowerCase();
+                    preExistingLowerNames.add(low);
+                    claimedLowerNames.add(low);
+                    existingDirLowerNames.add(low);
+                }
+            }
+            for (const file of initialDirData?.files || []) {
+                if (file?.name) {
+                    const low = file.name.toLowerCase();
+                    preExistingLowerNames.add(low);
+                    claimedLowerNames.add(low);
+                    existingFileLowerNames.add(low);
+                }
+            }
+        }
 
         try {
             for (const item of activeItems) {
@@ -437,11 +659,18 @@ export default function ContextMenuProvider({ children }) {
                                 newPath: destPath
                             });
                             finishOperation(opId, 'done');
+                            movedLocalPairs.push({ fromPath: sourcePath, toPath: destPath });
                             anySucceeded = true;
                         } catch (itemError) {
                             finishOperation(opId, 'error', itemError.message || itemError);
                             console.error(`Failed to move ${sourcePath}:`, itemError);
                             showError(`Failed to move "${fileName}": ${itemError.message || itemError}`);
+                            if (isWindowsPlatform(sourcePath) && isFileSharingViolationError(itemError)) {
+                                openFileLockersModal({
+                                    paths: [sourcePath],
+                                    errorContext: itemError?.message || String(itemError),
+                                });
+                            }
                             remainingCutItems.push(item);
                         }
                     }
@@ -456,24 +685,31 @@ export default function ContextMenuProvider({ children }) {
                         : (!sourceIsSftp && !destIsSftp
                             && normalizePath(sourcePath).toLowerCase() === normalizePath(destPath).toLowerCase());
                     let targetExists = isSameLoc;
-                    if (!targetExists && !destIsSftp) {
-                        try {
-                            const dirJson = await invoke('open_directory', { path: destRoot });
-                            const dirData = JSON.parse(dirJson);
-                            const allEntries = [...(dirData.directories || []), ...(dirData.files || [])];
-                            targetExists = allEntries.some(
-                                (entry) => entry.name.toLowerCase() === fileName.toLowerCase()
-                            );
-                        } catch {
-                            targetExists = false;
+                    let existingEntryIsDir = undefined;
+                    const lowerFileName = fileName.toLowerCase();
+                    if (!destIsSftp) {
+                        if (existingDirLowerNames.has(lowerFileName)) {
+                            targetExists = true;
+                            existingEntryIsDir = true;
+                        } else if (existingFileLowerNames.has(lowerFileName)) {
+                            targetExists = true;
+                            existingEntryIsDir = false;
+                        } else if (claimedLowerNames.has(lowerFileName)) {
+                            targetExists = true;
                         }
-                    } else if (!targetExists && destIsSftp && destRoot === currentPath && currentDirData) {
+                    } else if (!targetExists && destRoot === currentPath && currentDirData) {
                         const allEntries = [...(currentDirData.directories || []), ...(currentDirData.files || [])];
                         targetExists = allEntries.some((entry) => entry.name === fileName);
                     }
 
+                    let shouldAtomicOverwrite = false;
+                    let wasReplaceTrash = false;
                     if (targetExists) {
-                        const resolution = await requestConflictResolution({
+                        const conflictResolverFn =
+                            typeof resolveConflict === 'function'
+                                ? resolveConflict
+                                : requestConflictResolution;
+                        const resolution = await conflictResolverFn({
                             itemName: fileName,
                             sourcePath,
                             destPath,
@@ -485,12 +721,31 @@ export default function ContextMenuProvider({ children }) {
                         if (resolution.action === 'replace') {
                             if (destIsSftp) {
                                 await deleteSftpItem(destPath, itemIsDir);
-                            } else {
+                            } else if (
+                                typeof existingEntryIsDir === 'boolean' &&
+                                typeof itemIsDir === 'boolean' &&
+                                existingEntryIsDir !== itemIsDir
+                            ) {
                                 await invoke('move_to_trash', { path: destPath }).catch(() => {});
+                                wasReplaceTrash = true;
+                            } else {
+                                shouldAtomicOverwrite = true;
                             }
                         } else if (resolution.action === 'rename_new') {
                             const chosen = (resolution.customName || '').trim();
-                            destPath = chosen ? joinPath(destRoot, chosen) : await generateUniqueDestPath(destRoot, fileName);
+                            if (!destIsSftp) {
+                                const candidate = chosen || fileName;
+                                const uniqueName = disambiguateCopyEntryName(
+                                    candidate,
+                                    claimedLowerNames,
+                                    Boolean(itemIsDir)
+                                );
+                                destPath = joinPath(destRoot, uniqueName);
+                            } else {
+                                destPath = chosen
+                                    ? joinPath(destRoot, chosen)
+                                    : await generateUniqueDestPath(destRoot, fileName);
+                            }
                         } else if (resolution.action === 'rename_original') {
                             const origNewName = (resolution.customName || '').trim();
                             if (!origNewName) continue;
@@ -501,6 +756,13 @@ export default function ContextMenuProvider({ children }) {
                                     oldPath: destPath,
                                     newPath: joinPath(destRoot, origNewName),
                                 });
+                                preExistingLowerNames.delete(lowerFileName);
+                                claimedLowerNames.delete(lowerFileName);
+                                existingDirLowerNames.delete(lowerFileName);
+                                existingFileLowerNames.delete(lowerFileName);
+                                const origLower = origNewName.toLowerCase();
+                                preExistingLowerNames.add(origLower);
+                                claimedLowerNames.add(origLower);
                             }
                         }
                     }
@@ -511,7 +773,10 @@ export default function ContextMenuProvider({ children }) {
                             if (copied) anySucceeded = true;
                         } else if (sourceIsSftp && !destIsSftp) {
                             const downloaded = await downloadSftpItem(sourcePath, destPath, itemIsDir);
-                            if (downloaded) anySucceeded = true;
+                            if (downloaded) {
+                                claimedLowerNames.add(getFileName(destPath).toLowerCase());
+                                anySucceeded = true;
+                            }
                         } else {
                             const uploaded = await uploadSftpItem(sourcePath, destPath, itemIsDir);
                             if (uploaded) anySucceeded = true;
@@ -524,14 +789,35 @@ export default function ContextMenuProvider({ children }) {
                             itemsTotal: 1,
                         });
                         try {
-                            await invoke('copy_file_or_dir', {
-                                sourcePath: sourcePath,
-                                destinationPath: destPath,
-                                ...(opId ? { operationId: opId } : {}),
-                            });
+                            await runQueuedOrImmediate(opId, () =>
+                                invoke('copy_file_or_dir', {
+                                    sourcePath: sourcePath,
+                                    destinationPath: destPath,
+                                    ...(opId ? { operationId: opId } : {}),
+                                    ...(shouldAtomicOverwrite ? { overwrite: true } : {}),
+                                })
+                            );
                             finishOperation(opId, 'done');
+                            const finalCreatedLower = getFileName(destPath).toLowerCase();
+                            if (
+                                !shouldAtomicOverwrite &&
+                                !wasReplaceTrash &&
+                                !preExistingLowerNames.has(finalCreatedLower)
+                            ) {
+                                createdLocalCopies.push(destPath);
+                            }
+                            claimedLowerNames.add(finalCreatedLower);
+                            if (itemIsDir) {
+                                existingDirLowerNames.add(finalCreatedLower);
+                            } else {
+                                existingFileLowerNames.add(finalCreatedLower);
+                            }
                             anySucceeded = true;
                         } catch (copyErr) {
+                            if (isOperationCancelledError(copyErr)) {
+                                finishOperation(opId, 'cancelled');
+                                continue;
+                            }
                             finishOperation(opId, 'error', copyErr.message || copyErr);
                             throw copyErr;
                         }
@@ -548,17 +834,22 @@ export default function ContextMenuProvider({ children }) {
                 }
             }
 
-            // Reload directory if at least one item succeeded
+            if (movedLocalPairs.length > 0) {
+                pushUndo({ type: 'move', moves: movedLocalPairs });
+            } else if (createdLocalCopies.length > 0) {
+                pushUndo({ type: 'copy', createdPaths: createdLocalCopies });
+            }
+
             if (anySucceeded && currentPath) {
                 await loadDirectory(currentPath);
             }
         } catch (error) {
-            console.error('Paste operation failed:', error);
-            showError(`Failed to paste: ${error.message || error}`);
-        } finally {
-            setIsProcessing(false);
+            if (!isOperationCancelledError(error)) {
+                console.error('Paste operation failed:', error);
+                showError(`Failed to paste: ${error.message || error}`);
+            }
         }
-    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, generateUniqueDestPath, startOperation, finishOperation]);
+    }, [clipboard, currentPath, currentDirData, loadDirectory, isSftpPath, copySftpItem, moveSftpItem, deleteSftpItem, renameSftpItem, downloadSftpItem, uploadSftpItem, generateUniqueDestPath, startOperation, finishOperation, runQueuedOrImmediate, resolveConflict, pushUndo, t]);
 
     const isDeletingRef = useRef(false);
 
@@ -604,16 +895,62 @@ export default function ContextMenuProvider({ children }) {
             try {
                 let anyDeleted = false;
                 let doneCount = 0;
-                for (const item of topLevelItems) {
+                const sftpItems = topLevelItems.filter((item) => isSftpPath(item.path));
+                const localItems = topLevelItems.filter((item) => !isSftpPath(item.path));
+
+                for (const item of sftpItems) {
                     const ok = await moveToTrash(item.path, { skipReload: true });
                     if (ok) {
                         anyDeleted = true;
                     }
                     doneCount += 1;
-                    if (opId && !isSftpPath(item.path)) {
-                        updateOperation(opId, { itemsDone: doneCount, currentItem: item.name });
+                }
+
+                if (localItems.length === 1) {
+                    const ok = await moveToTrash(localItems[0].path, { skipReload: true });
+                    if (ok) {
+                        anyDeleted = true;
+                    }
+                    doneCount += 1;
+                    if (opId) {
+                        updateOperation(opId, { itemsDone: doneCount, currentItem: localItems[0].name });
+                    }
+                } else if (localItems.length >= 2) {
+                    const localPaths = localItems.map((it) => it.path);
+                    try {
+                        await invoke('move_items_to_trash', { paths: localPaths });
+                        anyDeleted = true;
+                        doneCount += localItems.length;
+                        if (opId) {
+                            updateOperation(opId, {
+                                itemsDone: doneCount,
+                                currentItem: localItems[localItems.length - 1].name,
+                            });
+                        }
+                        clearSelection?.();
+                    } catch (batchErr) {
+                        const errMsg = formatErrorMessage(batchErr);
+                        console.error('Batch move_items_to_trash failed:', batchErr);
+                        showError(`Failed to move items to trash: ${errMsg}`);
+                        if (
+                            localPaths.some((p) => isWindowsPlatform(p)) &&
+                            isFileSharingViolationError(batchErr)
+                        ) {
+                            openFileLockersModal({
+                                paths: localPaths,
+                                errorContext: errMsg,
+                                onRetry: async () => {
+                                    await invoke('move_items_to_trash', { paths: localPaths });
+                                    clearSelection?.();
+                                    if (currentPath) {
+                                        await loadDirectory(currentPath);
+                                    }
+                                },
+                            });
+                        }
                     }
                 }
+
                 if (opId) {
                     finishOperation(opId, anyDeleted ? 'done' : 'error');
                 }
@@ -632,7 +969,7 @@ export default function ContextMenuProvider({ children }) {
         } finally {
             isDeletingRef.current = false;
         }
-    }, [moveToTrash, settings?.confirm_delete, currentPath, loadDirectory, isSftpPath, startOperation, updateOperation, finishOperation]);
+    }, [moveToTrash, clearSelection, settings?.confirm_delete, currentPath, loadDirectory, isSftpPath, startOperation, updateOperation, finishOperation]);
 
     // Rename item - dispatch event to open rename modal
     const renameItem = useCallback((item) => {
@@ -748,8 +1085,58 @@ export default function ContextMenuProvider({ children }) {
         }
     }, [currentPath, loadDirectory, isSftpPath, downloadAndOpenSftpFile, parseSftpPath, generateUniqueDestPath, startOperation, finishOperation]);
 
-    // Unzip item
-    const unzipItem = useCallback(async (item) => {
+    // Extract local archive or selected archive entries
+    const extractArchiveItems = useCallback(async (archiveFilePath, destinationDir, entryPaths = null, refreshCallback = null) => {
+        if (!archiveFilePath || !destinationDir) return;
+        const title = entryPaths && entryPaths.length === 1
+            ? getFileName(entryPaths[0])
+            : (entryPaths && entryPaths.length > 1
+                ? `${entryPaths.length} ${t('common.items', 'items')}`
+                : (getFileName(archiveFilePath) || archiveFilePath));
+        const opId = startOperation({
+            kind: 'archive',
+            title,
+            subtitle: `→ ${destinationDir}`,
+            ...(entryPaths && entryPaths.length > 0 ? { itemsTotal: entryPaths.length } : {}),
+        });
+        try {
+            await runQueuedOrImmediate(opId, () =>
+                invoke('extract_archive_entries', {
+                    archivePath: archiveFilePath,
+                    ...(entryPaths && entryPaths.length > 0 ? { entryPaths } : {}),
+                    destinationDir,
+                    overwrite: false,
+                    ...(opId ? { operationId: opId } : {}),
+                })
+            );
+            finishOperation(opId, 'done');
+            showSuccess(`Successfully extracted ${title}`);
+            if (typeof refreshCallback === 'function') {
+                refreshCallback();
+            } else if (currentPath && isSameDirectoryPath(destinationDir, currentPath)) {
+                await loadDirectory(currentPath);
+            }
+        } catch (error) {
+            if (isOperationCancelledError(error)) {
+                finishOperation(opId, 'cancelled');
+                return;
+            }
+            finishOperation(opId, 'error', error?.message || error);
+            console.error('Archive extraction failed:', error);
+            showError(`Failed to extract: ${error?.message || error}`);
+        }
+    }, [currentPath, loadDirectory, startOperation, finishOperation, runQueuedOrImmediate, t]);
+
+    // Unzip item (SFTP zip fallback + multi-format local archive extraction)
+    const unzipItem = useCallback(async (item, destinationDir = null, refreshCallback = null) => {
+        if (!item?.path) return;
+
+        if (!isSftpPath(item.path) && isBrowsableArchiveFile(item.name)) {
+            const targetDir = destinationDir || currentPath || getDirectoryPath(item.path);
+            await extractArchiveItems(item.path, targetDir, null, refreshCallback);
+            return;
+        }
+
         if (!item.name.toLowerCase().endsWith('.zip')) return;
 
         setIsProcessing(true);
@@ -957,7 +1344,7 @@ export default function ContextMenuProvider({ children }) {
 
         const folderName = getFileName(folderPath) || folderPath;
 
-        if (isRootPath(folderPath) || isSftpPath(folderPath)) {
+        if (isRootPath(folderPath) || isSftpPath(folderPath) || isArchivePath(folderPath)) {
             return {
                 name: folderName || 'Root',
                 path: folderPath,
@@ -1055,24 +1442,84 @@ export default function ContextMenuProvider({ children }) {
     }, [getCurrentFolderMetadata]);
 
     // Generate menu items
-    const getMenuItemsForContext = useCallback((contextTarget, overrideSelectedItems = null, overrideSysHasFiles = null) => {
+    const getMenuItemsForContext = useCallback((contextTarget, overrideSelectedItems = null, overrideSysHasFiles = null, contextOptions = null) => {
+        const effectiveDir = contextOptions?.panePath || currentPath;
+        const onRefreshPane = contextOptions?.onRefresh || null;
         const isDirectory = contextTarget && (contextTarget.isDirectory || ('sub_file_count' in contextTarget));
         const isFile = contextTarget && !isDirectory;
         const effectiveSysHasFiles = overrideSysHasFiles !== null ? overrideSysHasFiles : systemClipboardHasFiles;
         const hasClipboard = clipboard.items.length > 0 || effectiveSysHasFiles;
-        const isZipFile = Boolean(contextTarget && !isDirectory && contextTarget.name?.toLowerCase().endsWith('.zip'));
+        const inArchiveDir = Boolean(
+            (effectiveDir && isArchivePath(effectiveDir)) ||
+            (contextTarget?.path && isArchivePath(contextTarget.path))
+        );
+        const isLocalBrowsableArchive = Boolean(
+            contextTarget &&
+            !isDirectory &&
+            !inArchiveDir &&
+            !isSftpPath(contextTarget.path) &&
+            isBrowsableArchiveFile(contextTarget.name)
+        );
+        const isSftpZipFile = Boolean(
+            contextTarget &&
+            !isDirectory &&
+            isSftpPath(contextTarget.path) &&
+            contextTarget.name?.toLowerCase().endsWith('.zip')
+        );
         const effectiveSelectedItems = Array.isArray(overrideSelectedItems) ? overrideSelectedItems : selectedItems;
         const selectionCount = contextTarget ? (effectiveSelectedItems.length || 1) : 0;
+
+        // Empty space context menu inside an archive virtual folder (read-only)
+        if (!contextTarget && inArchiveDir) {
+            const parsedDir = parseArchivePath(effectiveDir);
+            const parentHostDir = parsedDir ? getDirectoryPath(parsedDir.archivePath) : null;
+            return [
+                ...(parsedDir && parentHostDir ? [{
+                    id: 'extract-to-parent',
+                    label: t('archive.extractToParent', 'Extract to Parent Folder'),
+                    icon: 'extract',
+                    disabled: isProcessing,
+                    action: () => extractArchiveItems(
+                        parsedDir.archivePath,
+                        parentHostDir,
+                        parsedDir.innerPath ? [parsedDir.innerPath] : null
+                    )
+                }, { type: 'separator' }] : []),
+                {
+                    id: 'properties',
+                    label: 'Properties',
+                    icon: 'properties',
+                    action: () => showProperties(effectiveDir)
+                },
+                { type: 'separator' },
+                {
+                    id: 'refresh',
+                    label: 'Refresh',
+                    icon: 'refresh',
+                    action: () => (onRefreshPane ? onRefreshPane() : loadDirectory(effectiveDir))
+                }
+            ];
+        }
 
         // Empty space context menu
         if (!contextTarget) {
             return [
+                ...(canUndo ? [
+                    {
+                        id: 'undo',
+                        label: `${t('undo.menuLabel', 'Undo')} (Ctrl+Z)`,
+                        icon: 'undo',
+                        disabled: isProcessing || isUndoing,
+                        action: () => performUndo()
+                    },
+                    { type: 'separator' }
+                ] : []),
                 {
                     id: 'paste',
                     label: 'Paste',
                     icon: 'paste',
                     disabled: !hasClipboard || isProcessing,
-                    action: () => pasteFromClipboard(currentPath)
+                    action: () => pasteFromClipboard(effectiveDir)
                 },
                 { type: 'separator' },
                 {
@@ -1096,23 +1543,112 @@ export default function ContextMenuProvider({ children }) {
                     id: 'properties',
                     label: 'Properties',
                     icon: 'properties',
-                    action: () => showProperties(currentPath)
+                    action: () => showProperties(effectiveDir)
                 },
                 { type: 'separator' },
                 {
                     id: 'refresh',
                     label: 'Refresh',
                     icon: 'refresh',
-                    action: () => loadDirectory(currentPath)
+                    action: () => (onRefreshPane ? onRefreshPane() : loadDirectory(effectiveDir))
                 }
             ];
         }
 
         // File/folder context menu
         const targetItems = selectionCount > 1 ? effectiveSelectedItems : [contextTarget];
+
+        // Context menu for entries INSIDE an archive virtual folder (read-only + Copy / Extract)
+        if (inArchiveDir) {
+            const parsedTarget = parseArchivePath(contextTarget.path);
+            const parentHostDir = parsedTarget ? getDirectoryPath(parsedTarget.archivePath) : null;
+            const selectedEntryPaths = targetItems
+                .map((item) => parseArchivePath(item.path)?.innerPath)
+                .filter(Boolean);
+
+            const archiveMenu = [];
+            if (isDirectory && selectionCount === 1) {
+                archiveMenu.push({
+                    id: 'open',
+                    label: 'Open',
+                    icon: 'open',
+                    action: async () => {
+                        await loadDirectory(contextTarget.path);
+                        updateNavigationHistory(contextTarget.path);
+                    }
+                });
+            }
+            if (isFile && selectionCount === 1) {
+                archiveMenu.push({
+                    id: 'view-archive-text',
+                    label: t('archive.viewText', 'View Text (F3)'),
+                    icon: 'file',
+                    disabled: isProcessing,
+                    action: () => {
+                        document.dispatchEvent(new CustomEvent('open-text-editor', {
+                            detail: { item: contextTarget }
+                        }));
+                    }
+                });
+            }
+            if (archiveMenu.length > 0) {
+                archiveMenu.push({ type: 'separator' });
+            }
+            archiveMenu.push({
+                id: 'copy',
+                label: t('common.copy', 'Copy'),
+                icon: 'copy',
+                disabled: isProcessing,
+                action: () => copyToClipboard(targetItems)
+            });
+            if (parsedTarget && parentHostDir && selectedEntryPaths.length > 0) {
+                archiveMenu.push({
+                    id: 'extract-to-parent',
+                    label: t('archive.extractToParent', 'Extract to Parent Folder'),
+                    icon: 'extract',
+                    disabled: isProcessing,
+                    action: () => extractArchiveItems(
+                        parsedTarget.archivePath,
+                        parentHostDir,
+                        selectedEntryPaths
+                    )
+                });
+            }
+            archiveMenu.push(
+                { type: 'separator' },
+                {
+                    id: 'copy-path',
+                    label: 'Copy Path',
+                    icon: 'copy',
+                    disabled: selectionCount > 1 || isProcessing,
+                    action: () => copyPath(contextTarget)
+                },
+                { type: 'separator' },
+                {
+                    id: 'properties',
+                    label: 'Properties',
+                    icon: 'properties',
+                    disabled: selectionCount > 1,
+                    action: () => showProperties(contextTarget)
+                }
+            );
+            return archiveMenu;
+        }
+
         const itemIsInFavorites = isInFavorites(contextTarget);
 
         const menuItems = [
+            ...(isLocalBrowsableArchive && selectionCount === 1 ? [{
+                id: 'open-archive',
+                label: t('archive.openArchive', 'Open Archive'),
+                icon: 'open',
+                disabled: isProcessing,
+                action: async () => {
+                    const virtualRoot = buildArchivePath(contextTarget.path, '');
+                    await loadDirectory(virtualRoot);
+                    updateNavigationHistory(virtualRoot);
+                }
+            }] : []),
             {
                 id: 'open',
                 label: 'Open',
@@ -1122,6 +1658,10 @@ export default function ContextMenuProvider({ children }) {
                     if (isDirectory) {
                         await loadDirectory(contextTarget.path);
                         updateNavigationHistory(contextTarget.path);
+                    } else if (isLocalBrowsableArchive) {
+                        const virtualRoot = buildArchivePath(contextTarget.path, '');
+                        await loadDirectory(virtualRoot);
+                        updateNavigationHistory(virtualRoot);
                     } else {
                         try {
                             // Handle SFTP files differently - download and open locally
@@ -1203,13 +1743,41 @@ export default function ContextMenuProvider({ children }) {
                 disabled: selectionCount > 1 || isProcessing,
                 action: () => renameItem(contextTarget)
             },
+            ...(selectionCount >= 2 ? [{
+                id: 'bulk-rename',
+                label: t('bulkRename.menuLabel', 'Bulk Rename...'),
+                icon: 'rename',
+                disabled: isProcessing,
+                action: () => {
+                    document.dispatchEvent(new CustomEvent('open-bulk-rename-modal', {
+                        detail: {
+                            items: targetItems,
+                            directoryData: effectiveDir === currentPath ? currentDirData : null,
+                            directoryPath: effectiveDir,
+                            onRefresh: onRefreshPane,
+                        }
+                    }));
+                }
+            }] : []),
             {
                 id: 'delete',
                 label: 'Delete',
                 icon: 'delete',
                 disabled: isProcessing,
                 action: () => deleteItems(targetItems)
-            }
+            },
+            ...(!isSftpPath(contextTarget.path) && isWindowsPlatform(contextTarget.path) ? [{
+                id: 'file-lockers',
+                label: t('lockers.menuLabel', 'Who locks this?'),
+                icon: 'search',
+                disabled: isProcessing,
+                action: () => {
+                    const lockPaths = targetItems
+                        .map((it) => it?.path)
+                        .filter((p) => p && !isSftpPath(p) && !isArchivePath(p));
+                    openFileLockersModal({ paths: lockPaths });
+                }
+            }] : [])
         ];
 
         // Add "Add as Template" for files only
@@ -1226,16 +1794,20 @@ export default function ContextMenuProvider({ children }) {
             );
         }
 
-        // Add zip/unzip options
-        if (isZipFile && selectionCount === 1) {
+        // Add archive extraction / compression options
+        if ((isLocalBrowsableArchive || isSftpZipFile) && selectionCount === 1) {
             menuItems.push(
                 { type: 'separator' },
                 {
                     id: 'extract',
-                    label: 'Extract Here',
+                    label: t('archive.extractHere', 'Extract Here'),
                     icon: 'extract',
                     disabled: isProcessing,
-                    action: () => unzipItem(contextTarget)
+                    action: () => unzipItem(
+                        contextTarget,
+                        effectiveDir || getDirectoryPath(contextTarget.path),
+                        onRefreshPane
+                    )
                 }
             );
         } else {
@@ -1346,15 +1918,15 @@ export default function ContextMenuProvider({ children }) {
         );
 
         return menuItems;
-    }, [selectedItems, clipboard, systemClipboardHasFiles, isProcessing, currentPath, copyToClipboard, cutToClipboard, pasteFromClipboard, deleteItems, renameItem, loadDirectory, showProperties, addToFavorites, removeFromFavorites, updateNavigationHistory, zipItems, unzipItem, isInFavorites, getCurrentFolderMetadata, generateHash, generateHashToFile, compareHash, copyPath, addAsTemplate, isSftpPath, downloadAndOpenSftpFile, parseSftpPath]);
+    }, [selectedItems, clipboard, systemClipboardHasFiles, isProcessing, canUndo, isUndoing, performUndo, currentPath, currentDirData, copyToClipboard, cutToClipboard, pasteFromClipboard, deleteItems, renameItem, loadDirectory, showProperties, addToFavorites, removeFromFavorites, updateNavigationHistory, zipItems, unzipItem, extractArchiveItems, isInFavorites, getCurrentFolderMetadata, generateHash, generateHashToFile, compareHash, copyPath, addAsTemplate, isSftpPath, downloadAndOpenSftpFile, parseSftpPath, t]);
 
     // Open context menu
-    const openContextMenu = useCallback((e, contextTarget = null, overrideSelectedItems = null) => {
+    const openContextMenu = useCallback((e, contextTarget = null, overrideSelectedItems = null, contextOptions = null) => {
         e.preventDefault();
 
         console.log('🎯 Opening context menu for:', contextTarget?.name || 'empty space');
 
-        const menuItems = getMenuItemsForContext(contextTarget, overrideSelectedItems);
+        const menuItems = getMenuItemsForContext(contextTarget, overrideSelectedItems, null, contextOptions);
 
         setPosition({ x: e.clientX, y: e.clientY });
         setTarget(contextTarget);
@@ -1362,7 +1934,7 @@ export default function ContextMenuProvider({ children }) {
         setIsOpen(true);
 
         refreshSystemClipboard().then(({ hasFiles }) => {
-            setItems(getMenuItemsForContext(contextTarget, overrideSelectedItems, hasFiles));
+            setItems(getMenuItemsForContext(contextTarget, overrideSelectedItems, hasFiles, contextOptions));
         }).catch(() => {});
     }, [getMenuItemsForContext, refreshSystemClipboard]);
 

@@ -2,6 +2,8 @@ import { invoke } from '@tauri-apps/api/core';
 import { useLayoutEffect, useState, useCallback, useRef } from 'react';
 import { useSftp } from '../providers/SftpProvider';
 import { formatErrorMessage } from '../utils/formatters';
+import { getFileName } from '../utils/pathUtils';
+import { isArchivePath, parseArchivePath } from '../utils/archivePaths';
 
 /**
  * Hook for managing file/folder preview functionality
@@ -39,8 +41,34 @@ export function usePreview(
     try {
       let previewPayload;
 
-      // Check if this is an SFTP path
-      if (isSftpPath(path)) {
+      // Check if this is an archive virtual path
+      if (isArchivePath(path)) {
+        const parsed = parseArchivePath(path);
+        const focused = getFocusedItem?.();
+        const isDir = focused && focused.path === path && Boolean(focused.isDirectory || focused.is_directory || 'sub_file_count' in focused);
+        if (isDir || !parsed?.innerPath) {
+          previewPayload = {
+            kind: 'Folder',
+            name: getFileName(path) || 'Folder',
+            size: 0,
+            item_count: (focused?.sub_file_count || 0) + (focused?.sub_dir_count || 0),
+            modified: focused?.last_modified || null,
+          };
+        } else {
+          const win = await invoke('read_archive_text_window', {
+            archivePath: parsed.archivePath,
+            entryPath: parsed.innerPath,
+            offset: 0,
+            maxBytes: 65536,
+          });
+          previewPayload = {
+            kind: 'Text',
+            name: getFileName(path) || parsed.innerPath,
+            text: win.text || '',
+            truncated: Number(win.bytes_read || 0) < Number(win.total_bytes || 0),
+          };
+        }
+      } else if (isSftpPath(path)) {
         const parsed = parseSftpPath(path);
         if (parsed && parsed.connection) {
           const port = Number(parsed.connection.port);

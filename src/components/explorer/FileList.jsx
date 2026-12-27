@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
+import React, { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from 'react';
 import { getFileType } from '../../utils/formatters';
 import {
     MODIFIED_DATE_PARTS,
@@ -7,13 +7,17 @@ import {
     getModifiedBadgeLabel,
     groupFileItems,
 } from '../../utils/fileGrouping';
-import { joinPath, normalizePath } from '../../utils/pathUtils';
+import { getFileName, joinPath, normalizePath } from '../../utils/pathUtils';
+import { isArchivePath, parseArchivePath } from '../../utils/archivePaths';
+import { matchesFilterPattern } from '../../utils/wildcardFilter';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useContextMenu } from '../../providers/ContextMenuProvider';
 import { useSettings } from '../../providers/SettingsProvider';
+import { useOperations } from '../../providers/OperationsProvider';
 import { useTranslation } from '../../i18n';
 import { showError, showSuccess } from '../../utils/NotificationSystem';
+import { isOperationCancelledError } from '../../utils/fileLockUtils';
 import { invoke } from '@tauri-apps/api/core';
 import FileItem from './FileItem';
 import EmptyState from './EmptyState';
@@ -35,6 +39,64 @@ const mapSettingSortKey = (sortBy) => {
 };
 
 const mapSettingSortDirection = (sortDir) => (sortDir === 'Descending' ? 'desc' : 'asc');
+
+const isInPlaceListingHydration = (prevData, nextData) => {
+    if (!prevData || !nextData) return false;
+    const prevDirs = prevData.directories || [];
+    const nextDirs = nextData.directories || [];
+    const prevFiles = prevData.files || [];
+    const nextFiles = nextData.files || [];
+    if (prevDirs.length !== nextDirs.length || prevFiles.length !== nextFiles.length) {
+        return false;
+    }
+    if (prevDirs.length === 0 && prevFiles.length === 0) {
+        return false;
+    }
+    for (let i = 0; i < prevDirs.length; i++) {
+        if (prevDirs[i]?.path !== nextDirs[i]?.path) return false;
+    }
+    for (let i = 0; i < prevFiles.length; i++) {
+        if (prevFiles[i]?.path !== nextFiles[i]?.path) return false;
+    }
+    return true;
+};
+
+const VIRTUALIZATION_THRESHOLD = 120;
+const DETAILS_ROW_HEIGHT = 44;
+const LIST_ROW_HEIGHT = 55;
+const LIST_ROW_GAP = 8;
+const GRID_ROW_HEIGHT = 135;
+const GRID_ROW_GAP = 12;
+const LIST_OVERSCAN_ROWS = 12;
+const GRID_OVERSCAN_ROWS = 5;
+
+const getVirtualLayoutMetrics = (viewMode, columnsPerRow) => {
+    if (viewMode === 'grid') {
+        return {
+            effectiveCols: Math.max(1, columnsPerRow),
+            rowHeight: GRID_ROW_HEIGHT,
+            rowGap: GRID_ROW_GAP,
+            rowStride: GRID_ROW_HEIGHT + GRID_ROW_GAP,
+            overscanRows: GRID_OVERSCAN_ROWS,
+        };
+    }
+    if (viewMode === 'list') {
+        return {
+            effectiveCols: 1,
+            rowHeight: LIST_ROW_HEIGHT,
+            rowGap: LIST_ROW_GAP,
+            rowStride: LIST_ROW_HEIGHT + LIST_ROW_GAP,
+            overscanRows: LIST_OVERSCAN_ROWS,
+        };
+    }
+    return {
+        effectiveCols: 1,
+        rowHeight: DETAILS_ROW_HEIGHT,
+        rowGap: 0,
+        rowStride: DETAILS_ROW_HEIGHT,
+        overscanRows: LIST_OVERSCAN_ROWS,
+    };
+};
 
 /**
  * Component to display a list of files and directories
@@ -71,6 +133,8 @@ const FileList = ({
     onModifiedDateModeChange,
     groupBy: controlledGroupBy,
     onGroupByChange,
+    filterPattern: controlledFilterPattern,
+    onFilterPatternChange,
 }) => {
     const fs = useFileSystem();
     const selectedItems = customSelectedItems !== undefined ? customSelectedItems : fs.selectedItems;
@@ -84,9 +148,27 @@ const FileList = ({
     const { openContextMenu } = useContextMenu();
     const { currentPath } = useHistory();
     const { settings } = useSettings();
+    const { startOperation, finishOperation } = useOperations();
     const { t, language } = useTranslation();
     const [localDateMode, setLocalDateMode] = useState('default');
     const [localGroupBy, setLocalGroupBy] = useState('none');
+    const [localFilterText, setLocalFilterText] = useState('');
+    const [isFilterOpen, setIsFilterOpen] = useState(() => Boolean(controlledFilterPattern));
+    const [isFilterPinned, setIsFilterPinned] = useState(false);
+    const filterInputRef = useRef(null);
+    const shouldFocusFilterRef = useRef(false);
+    const filterText = controlledFilterPattern !== undefined ? controlledFilterPattern : localFilterText;
+    const setFilterText = useCallback(
+        (val) => {
+            if (onFilterPatternChange) {
+                onFilterPatternChange(val);
+            }
+            if (controlledFilterPattern === undefined) {
+                setLocalFilterText(val);
+            }
+        },
+        [onFilterPatternChange, controlledFilterPattern]
+    );
     const modifiedDateMode = controlledDateMode !== undefined ? controlledDateMode : localDateMode;
     const groupBy = controlledGroupBy !== undefined ? controlledGroupBy : localGroupBy;
     const setModifiedDateMode = onModifiedDateModeChange || setLocalDateMode;
@@ -111,6 +193,106 @@ const FileList = ({
     const containerRef = useRef(null);
     const listRef = useRef(null);
     const [lastSelectedIndex, setLastSelectedIndex] = useState(-1);
+    const [scrollState, setScrollState] = useState({ scrollTop: 0, viewportHeight: 0 });
+    const pendingKeyboardScrollIndexRef = useRef(null);
+    const pointerFocusRef = useRef(false);
+    const prevFocusedPathRef = useRef(null);
+    const effectiveDirectory = targetDirectory !== undefined ? targetDirectory : currentPath;
+    const prevDirectoryRef = useRef(effectiveDirectory);
+
+    const clearAndCloseFilter = useCallback(() => {
+        setFilterText('');
+        setIsFilterOpen(false);
+    }, [setFilterText]);
+
+    const openFilterStrip = useCallback((initialPattern) => {
+        if (typeof initialPattern === 'string') {
+            setFilterText(initialPattern);
+        }
+        shouldFocusFilterRef.current = true;
+        setIsFilterOpen(true);
+        if (filterInputRef.current) {
+            filterInputRef.current.focus();
+            filterInputRef.current.select?.();
+            shouldFocusFilterRef.current = false;
+        }
+    }, [setFilterText]);
+
+    useEffect(() => {
+        if (isFilterOpen && shouldFocusFilterRef.current && filterInputRef.current) {
+            shouldFocusFilterRef.current = false;
+            filterInputRef.current.focus();
+            filterInputRef.current.select?.();
+        }
+    }, [isFilterOpen]);
+
+    useEffect(() => {
+        if (controlledFilterPattern) {
+            setIsFilterOpen(true);
+        }
+    }, [controlledFilterPattern]);
+
+    // Reset filter cleanly on directory navigation unless pinned
+    useEffect(() => {
+        if (prevDirectoryRef.current !== effectiveDirectory) {
+            prevDirectoryRef.current = effectiveDirectory;
+            if (!isFilterPinned) {
+                setFilterText('');
+                setIsFilterOpen(false);
+            }
+        }
+    }, [effectiveDirectory, isFilterPinned, setFilterText]);
+
+    // Listen for PathBreadcrumb wildcard pattern routing & toolbar filter toggle on active pane
+    useEffect(() => {
+        if (!isActive) return;
+        const handleApplyPaneFilter = (e) => {
+            const pattern = typeof e?.detail?.pattern === 'string' ? e.detail.pattern : '';
+            openFilterStrip(pattern);
+        };
+        const handleTogglePaneFilter = () => {
+            if (isFilterOpen && document.activeElement === filterInputRef.current) {
+                clearAndCloseFilter();
+            } else {
+                openFilterStrip();
+            }
+        };
+        document.addEventListener('apply-pane-filter', handleApplyPaneFilter);
+        document.addEventListener('toggle-pane-filter', handleTogglePaneFilter);
+        return () => {
+            document.removeEventListener('apply-pane-filter', handleApplyPaneFilter);
+            document.removeEventListener('toggle-pane-filter', handleTogglePaneFilter);
+        };
+    }, [isActive, isFilterOpen, openFilterStrip, clearAndCloseFilter]);
+
+    const measureScrollContainer = useCallback(() => {
+        const containerEl = containerRef.current;
+        const listEl = listRef.current;
+        const containerHeight = containerEl?.clientHeight || 0;
+        const listHeight = listEl?.clientHeight || 0;
+        const height = containerHeight || listHeight;
+        const top = containerHeight > 0
+            ? (containerEl?.scrollTop || 0)
+            : (listEl?.scrollTop || containerEl?.scrollTop || 0);
+        setScrollState((prev) => (
+            prev.viewportHeight === height && prev.scrollTop === top
+                ? prev
+                : { scrollTop: top, viewportHeight: height }
+        ));
+    }, []);
+
+    const handleScroll = useCallback((e) => {
+        const target = e?.currentTarget;
+        const height = (target?.clientHeight || 0)
+            || (containerRef.current?.clientHeight || 0)
+            || (listRef.current?.clientHeight || 0);
+        const top = target ? target.scrollTop : 0;
+        setScrollState((prev) => (
+            prev.scrollTop === top && prev.viewportHeight === height
+                ? prev
+                : { scrollTop: top, viewportHeight: height }
+        ));
+    }, []);
 
     /**
      * Calculate columns per row based on container width and item size
@@ -187,8 +369,10 @@ const FileList = ({
     // Calculate columns on mount and resize
     useEffect(() => {
         calculateColumnsPerRow();
+        measureScrollContainer();
         
         const handleResize = () => {
+            measureScrollContainer();
             setTimeout(calculateColumnsPerRow, 100);
         };
         
@@ -198,6 +382,7 @@ const FileList = ({
         let resizeObserver;
         if (containerRef.current && window.ResizeObserver) {
             resizeObserver = new ResizeObserver(() => {
+                measureScrollContainer();
                 setTimeout(calculateColumnsPerRow, 50);
             });
             resizeObserver.observe(containerRef.current);
@@ -209,18 +394,21 @@ const FileList = ({
                 resizeObserver.disconnect();
             }
         };
-    }, [calculateColumnsPerRow]);
+    }, [calculateColumnsPerRow, measureScrollContainer, isLoading]);
 
     // Also recalculate when view mode changes or data changes
     useEffect(() => {
         setTimeout(calculateColumnsPerRow, 100);
     }, [viewMode, data, calculateColumnsPerRow]);
 
+    const totalUnfilteredCount =
+        (data?.directories?.length || 0) + (data?.files?.length || 0);
+
     /**
-     * Returns sorted data based on current sort configuration
+     * Returns sorted (and inline-filtered) data based on current sort & filter configuration
      * @returns {Array} Sorted array of files and directories
      */
-    const sortedItems = useMemo(() => {
+    const allSortedItems = useMemo(() => {
         if (!data || (!data.directories?.length && !data.files?.length)) {
             return [];
         }
@@ -272,10 +460,89 @@ const FileList = ({
         });
     }, [data, sortConfig]);
 
+    const sortedItems = useMemo(() => {
+        if (!filterText || !filterText.trim()) {
+            return allSortedItems;
+        }
+        return allSortedItems.filter((item) => matchesFilterPattern(item.name, filterText));
+    }, [allSortedItems, filterText]);
+
+    const selectedPathSet = useMemo(
+        () => new Set((selectedItems || []).map((item) => item.path)),
+        [selectedItems]
+    );
+
+    const itemIndexMap = useMemo(() => {
+        const map = new Map();
+        for (let i = 0; i < sortedItems.length; i++) {
+            map.set(sortedItems[i].path, i);
+        }
+        return map;
+    }, [sortedItems]);
+
     const groupedResult = useMemo(() => {
         if (!sortedItems.length || groupBy === 'none') return null;
         return groupFileItems(sortedItems, groupBy, modifiedDateMode);
     }, [sortedItems, groupBy, modifiedDateMode]);
+
+    useLayoutEffect(() => {
+        measureScrollContainer();
+    }, [measureScrollContainer, viewMode, groupBy, sortedItems.length, isLoading]);
+
+    const isVirtualized =
+        groupBy === 'none' &&
+        sortedItems.length >= VIRTUALIZATION_THRESHOLD &&
+        scrollState.viewportHeight > 0;
+
+    const virtualWindow = useMemo(() => {
+        if (!isVirtualized) {
+            return {
+                items: sortedItems,
+                startIndex: 0,
+                endIndex: sortedItems.length,
+                topSpacerHeight: 0,
+                bottomSpacerHeight: 0,
+            };
+        }
+
+        const { effectiveCols, rowGap, rowStride, overscanRows } = getVirtualLayoutMetrics(
+            viewMode,
+            columnsPerRow
+        );
+        const totalRows = Math.ceil(sortedItems.length / effectiveCols);
+        const listOffsetTop = listRef.current?.offsetTop || 0;
+        const effectiveScrollTop = Math.max(0, scrollState.scrollTop - listOffsetTop);
+
+        const firstVisibleRow = Math.min(
+            Math.max(0, Math.floor(effectiveScrollTop / rowStride)),
+            Math.max(0, totalRows - 1)
+        );
+        const visibleRows = Math.ceil(scrollState.viewportHeight / rowStride) + 1;
+        const startRow = Math.max(0, firstVisibleRow - overscanRows);
+        const endRow = Math.min(totalRows, firstVisibleRow + visibleRows + overscanRows);
+
+        const startIndex = startRow * effectiveCols;
+        const endIndex = Math.min(sortedItems.length, endRow * effectiveCols);
+        const topSpacerHeight = startRow > 0 ? Math.max(0, startRow * rowStride - rowGap) : 0;
+        const remainingRows = Math.max(0, totalRows - endRow);
+        const bottomSpacerHeight =
+            remainingRows > 0 ? Math.max(0, remainingRows * rowStride - rowGap) : 0;
+
+        return {
+            items: sortedItems.slice(startIndex, endIndex),
+            startIndex,
+            endIndex,
+            topSpacerHeight,
+            bottomSpacerHeight,
+        };
+    }, [
+        isVirtualized,
+        sortedItems,
+        viewMode,
+        columnsPerRow,
+        scrollState.scrollTop,
+        scrollState.viewportHeight,
+    ]);
 
     useEffect(() => {
         if (!headerMenu) return;
@@ -348,6 +615,10 @@ const FileList = ({
 
         const targetDir = targetDirectory || currentPath;
         if (!targetDir) return;
+        if (isArchivePath(targetDir)) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
+            return;
+        }
 
         const refreshTarget = () => {
             if (onRefresh) {
@@ -369,6 +640,42 @@ const FileList = ({
             if (raw) {
                 const source = JSON.parse(raw);
                 if (source && source.path) {
+                    if (isArchivePath(source.path)) {
+                        if (targetDir.startsWith('sftp:')) {
+                            showError('Extracting archive entries directly to SFTP is not supported');
+                            return;
+                        }
+                        const archParsed = parseArchivePath(source.path);
+                        if (archParsed && archParsed.innerPath) {
+                            const title = source.name || getFileName(source.path);
+                            const opId = startOperation({
+                                kind: 'archive',
+                                title,
+                                subtitle: `→ ${targetDir}`,
+                                itemsTotal: 1,
+                            });
+                            try {
+                                await invoke('extract_archive_entries', {
+                                    archivePath: archParsed.archivePath,
+                                    entryPaths: [archParsed.innerPath],
+                                    destinationDir: targetDir,
+                                    overwrite: false,
+                                    ...(opId ? { operationId: opId } : {}),
+                                });
+                                finishOperation(opId, 'done');
+                            } catch (extErr) {
+                                if (isOperationCancelledError(extErr)) {
+                                    finishOperation(opId, 'cancelled');
+                                    return;
+                                }
+                                finishOperation(opId, 'error', extErr?.message || extErr);
+                                throw extErr;
+                            }
+                            showSuccess(`Extracted ${title}`);
+                            refreshTarget();
+                        }
+                        return;
+                    }
                     const dest = joinPath(targetDir, source.name);
                     if (!isSameTarget(source.path, dest)) {
                         await invoke('copy_file_or_dir', {
@@ -423,19 +730,20 @@ const FileList = ({
 
         // Determine if we clicked on an item or empty space
         const clickedItem = e.target.closest('[data-path]');
-        const item = clickedItem ? sortedItems.find(i => i.path === clickedItem.dataset.path) : null;
+        const clickedIdx = clickedItem ? itemIndexMap.get(clickedItem.dataset.path) : undefined;
+        const item = clickedIdx !== undefined ? sortedItems[clickedIdx] : null;
 
         let overrideSelection = null;
         if (item) {
-            const isAlreadySelected = selectedItems.some(s => s.path === item.path);
+            const isAlreadySelected = selectedPathSet.has(item.path);
             if (!isAlreadySelected) {
                 overrideSelection = [item];
                 selectMultiple([item]);
-                const idx = sortedItems.findIndex(i => i.path === item.path);
-                setLastSelectedIndex(idx);
+                setLastSelectedIndex(clickedIdx);
             } else {
                 overrideSelection = selectedItems;
             }
+            pointerFocusRef.current = true;
             setFocusedItem(item);
         }
 
@@ -459,6 +767,39 @@ const FileList = ({
                 return;
             }
 
+            // Ctrl+Shift+F: toggle / focus the active pane's inline Filter Strip
+            if (
+                (e.ctrlKey || e.metaKey) &&
+                e.shiftKey &&
+                (e.code === 'KeyF' || (typeof e.key === 'string' && e.key.toLowerCase() === 'f'))
+            ) {
+                e.preventDefault();
+                e.stopPropagation();
+                if (isFilterOpen && document.activeElement === filterInputRef.current && !filterText) {
+                    clearAndCloseFilter();
+                } else {
+                    openFilterStrip();
+                }
+                return;
+            }
+
+            // Escape closes/clears the inline Filter Strip when active (even if focus left the input)
+            if (
+                e.key === 'Escape' &&
+                !headerMenu &&
+                (isFilterOpen || Boolean(filterText)) &&
+                !(
+                    (e.target instanceof HTMLInputElement ||
+                        e.target instanceof HTMLTextAreaElement ||
+                        e.target?.isContentEditable) &&
+                    e.target !== filterInputRef.current
+                )
+            ) {
+                e.preventDefault();
+                clearAndCloseFilter();
+                return;
+            }
+
             // Don't handle arrow keys if user is typing in an input or textarea
             if (e.target instanceof HTMLInputElement || 
                 e.target instanceof HTMLTextAreaElement || 
@@ -469,8 +810,8 @@ const FileList = ({
 
             // Handle arrow key navigation for focused item
             if (sortedItems && sortedItems.length > 0) {
-                const currentFocusedIndex = focusedItem 
-                    ? sortedItems.findIndex(item => item.path === focusedItem.path)
+                const currentFocusedIndex = focusedItem
+                    ? (itemIndexMap.get(focusedItem.path) ?? -1)
                     : -1;
 
                 let newFocusedIndex = currentFocusedIndex;
@@ -583,6 +924,7 @@ const FileList = ({
 
                 const item = sortedItems[newFocusedIndex];
                 if (moved && item) {
+                    pendingKeyboardScrollIndexRef.current = newFocusedIndex;
                     if (e.shiftKey) {
                         // Shift+Arrow: select range from anchor to newFocusedIndex
                         const anchor = lastSelectedIndex !== -1 ? lastSelectedIndex : (currentFocusedIndex !== -1 ? currentFocusedIndex : 0);
@@ -595,7 +937,7 @@ const FileList = ({
                         selectMultiple(itemsToSelect);
                     } else if (e.ctrlKey || e.metaKey) {
                         // Cmd/Ctrl+Arrow: add/remove focused item to selection
-                        const isAlreadySelected = selectedItems.some(selected => selected.path === item.path);
+                        const isAlreadySelected = selectedPathSet.has(item.path);
                         if (isAlreadySelected) {
                             const otherSelected = selectedItems.filter(selected => selected.path !== item.path);
                             selectMultiple(otherSelected);
@@ -663,7 +1005,81 @@ const FileList = ({
             document.removeEventListener('select-item', handleSelectItem);
             document.removeEventListener('clear-selection', handleClearSelection);
         };
-    }, [isActive, selectItem, selectMultiple, clearSelection, sortedItems, focusedItem, setFocusedItem, selectedItems, lastSelectedIndex, loadDirectory, openFile, viewMode, showError, disableArrowKeys, columnsPerRow]);
+    }, [isActive, selectItem, selectMultiple, clearSelection, sortedItems, itemIndexMap, selectedPathSet, focusedItem, setFocusedItem, selectedItems, lastSelectedIndex, loadDirectory, openFile, viewMode, showError, disableArrowKeys, columnsPerRow, isFilterOpen, filterText, headerMenu, openFilterStrip, clearAndCloseFilter]);
+
+    // Scroll focused item into view when moved via keyboard arrows or programmatic focus change
+    useLayoutEffect(() => {
+        if (!focusedItem || !sortedItems.length) {
+            prevFocusedPathRef.current = focusedItem?.path ?? null;
+            return;
+        }
+        const focusedChanged = prevFocusedPathRef.current !== focusedItem.path;
+        prevFocusedPathRef.current = focusedItem.path;
+
+        const fromKeyboard = pendingKeyboardScrollIndexRef.current !== null;
+        pendingKeyboardScrollIndexRef.current = null;
+        const fromPointer = pointerFocusRef.current;
+        pointerFocusRef.current = false;
+
+        if (!fromKeyboard && (!focusedChanged || fromPointer)) return;
+
+        const focusedIdx = itemIndexMap.get(focusedItem.path);
+        if (focusedIdx === undefined) return;
+
+        if (isVirtualized) {
+            const { effectiveCols, rowHeight, rowStride } = getVirtualLayoutMetrics(
+                viewMode,
+                columnsPerRow
+            );
+            const targetRow = Math.floor(focusedIdx / effectiveCols);
+            const listOffsetTop = listRef.current?.offsetTop || 0;
+            const headerHeight =
+                viewMode === 'details'
+                    ? (containerRef.current?.querySelector('.file-list-header')?.offsetHeight || 0)
+                    : 0;
+            const rowTop = listOffsetTop + targetRow * rowStride;
+            const rowBottom = rowTop + rowHeight;
+
+            const scrollEl =
+                (containerRef.current?.clientHeight > 0 ? containerRef.current : listRef.current) ||
+                containerRef.current;
+            const vpHeight = scrollState.viewportHeight;
+            if (scrollEl && vpHeight > 0) {
+                const currentTop = scrollEl.scrollTop;
+                const visibleTop = currentTop + headerHeight;
+                const visibleBottom = currentTop + vpHeight;
+                let nextTop = currentTop;
+                if (rowTop < visibleTop) {
+                    nextTop = Math.max(0, rowTop - headerHeight);
+                } else if (rowBottom > visibleBottom) {
+                    nextTop = Math.max(0, rowBottom - vpHeight);
+                }
+                if (nextTop !== currentTop) {
+                    scrollEl.scrollTop = nextTop;
+                    setScrollState((prev) => ({ ...prev, scrollTop: nextTop }));
+                }
+            }
+            return;
+        }
+
+        if (fromKeyboard && containerRef.current) {
+            const nodes = containerRef.current.querySelectorAll('[data-path]');
+            for (let i = 0; i < nodes.length; i++) {
+                if (nodes[i].dataset.path === focusedItem.path) {
+                    nodes[i].scrollIntoView?.({ block: 'nearest' });
+                    break;
+                }
+            }
+        }
+    }, [
+        focusedItem,
+        isVirtualized,
+        sortedItems.length,
+        itemIndexMap,
+        viewMode,
+        columnsPerRow,
+        scrollState.viewportHeight,
+    ]);
 
     /**
      * Clears selection when displayed data changes
@@ -674,12 +1090,18 @@ const FileList = ({
     const prevDataRef = useRef();
 
     useEffect(() => {
-        // Only clear selection if the data object reference actually changed (navigation), not just selection
+        // Only clear selection & scroll on actual listing navigation, not in-place child-count hydration
         if (prevDataRef.current !== data) {
-            isFirstMount.current = true;
-            clearSelection();
-            setLastSelectedIndex(-1);
+            const isHydrationOnly = isInPlaceListingHydration(prevDataRef.current, data);
             prevDataRef.current = data;
+            if (!isHydrationOnly) {
+                isFirstMount.current = true;
+                clearSelection();
+                setLastSelectedIndex(-1);
+                if (containerRef.current) containerRef.current.scrollTop = 0;
+                if (listRef.current) listRef.current.scrollTop = 0;
+                setScrollState((prev) => (prev.scrollTop === 0 ? prev : { ...prev, scrollTop: 0 }));
+            }
         }
     }, [data, clearSelection]);
 
@@ -690,6 +1112,104 @@ const FileList = ({
             isFirstMount.current = false;
         }
     }, [sortedItems, focusedItem, setFocusedItem]);
+
+    const showFilterStrip = isFilterOpen || Boolean(filterText);
+
+    const handleFilterInputKeyDown = (e) => {
+        if (e.key === 'Escape') {
+            e.preventDefault();
+            e.stopPropagation();
+            clearAndCloseFilter();
+            e.currentTarget.blur();
+            return;
+        }
+        if ((e.key === 'ArrowDown' || e.key === 'Enter') && sortedItems.length > 0) {
+            e.preventDefault();
+            e.currentTarget.blur();
+            const firstMatch = sortedItems[0];
+            setFocusedItem(firstMatch);
+            selectMultiple([firstMatch]);
+            setLastSelectedIndex(0);
+        }
+    };
+
+    const renderFilterStrip = () => {
+        if (!showFilterStrip) return null;
+        return (
+            <div
+                className="file-filter-strip"
+                data-testid="file-filter-strip"
+                onClick={(e) => e.stopPropagation()}
+            >
+                <span className="file-filter-icon" aria-hidden="true">
+                    <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+                        <path
+                            d="M1.5 2.5h13l-5 6v4.2l-3 1.3V8.5l-5-6z"
+                            stroke="currentColor"
+                            strokeWidth="1.4"
+                            strokeLinejoin="round"
+                        />
+                    </svg>
+                </span>
+                <input
+                    ref={filterInputRef}
+                    type="text"
+                    className="file-filter-input"
+                    data-testid="file-filter-input"
+                    value={filterText}
+                    onChange={(e) => {
+                        setFilterText(e.target.value);
+                        if (!isFilterOpen) setIsFilterOpen(true);
+                    }}
+                    onKeyDown={handleFilterInputKeyDown}
+                    placeholder={t(
+                        'filter.placeholder',
+                        'Filter folder (*.sql, *2026*, *.tar.gz)...'
+                    )}
+                    aria-label={t(
+                        'filter.placeholder',
+                        'Filter folder (*.sql, *2026*, *.tar.gz)...'
+                    )}
+                />
+                <span
+                    className={`file-filter-count ${
+                        sortedItems.length === 0 && totalUnfilteredCount > 0 ? 'is-zero' : ''
+                    }`}
+                    data-testid="file-filter-count"
+                >
+                    {sortedItems.length} / {totalUnfilteredCount}
+                </span>
+                <button
+                    type="button"
+                    className={`file-filter-btn ${isFilterPinned ? 'is-active' : ''}`}
+                    onClick={() => setIsFilterPinned((prev) => !prev)}
+                    aria-pressed={isFilterPinned}
+                    title={
+                        isFilterPinned
+                            ? t('filter.unpin', 'Reset filter on folder change')
+                            : t('filter.pin', 'Keep filter when changing folders')
+                    }
+                    aria-label={
+                        isFilterPinned
+                            ? t('filter.unpin', 'Reset filter on folder change')
+                            : t('filter.pin', 'Keep filter when changing folders')
+                    }
+                >
+                    📌
+                </button>
+                <button
+                    type="button"
+                    className="file-filter-btn file-filter-clear-btn"
+                    data-testid="file-filter-clear"
+                    onClick={clearAndCloseFilter}
+                    title={t('filter.clear', 'Clear filter')}
+                    aria-label={t('filter.clear', 'Clear filter')}
+                >
+                    ✕
+                </button>
+            </div>
+        );
+    };
 
     // If data is null or loading, show loading state
     if (isLoading) {
@@ -703,23 +1223,43 @@ const FileList = ({
         );
     }
 
-    // If data is empty, show empty state
+    // If data is empty, show empty state (preserving Filter Strip if open)
     if (!data || (!data.directories?.length && !data.files?.length)) {
-        return (
+        const emptyContainer = (
             <div className="file-list-container">
                 <div
                     className="empty-state-container"
                     onClick={handleContainerClick}
                     onContextMenu={handleContextMenu}
-                    onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }}
+                    onDragOver={(e) => {
+                        e.preventDefault();
+                        if (e.dataTransfer) {
+                            e.dataTransfer.dropEffect = isArchivePath(targetDirectory || currentPath) ? 'none' : 'copy';
+                        }
+                    }}
                     onDrop={handleContainerDrop}
                     style={{ height: '100%', width: '100%' }}
                 >
                     <EmptyState
-                        type={isSearching ? 'no-results' : 'empty-folder'}
-                        searchTerm={isSearching ? searchTerm : undefined}
+                        type={isSearching || Boolean(filterText.trim()) ? 'no-results' : 'empty-folder'}
+                        searchTerm={
+                            filterText.trim()
+                                ? filterText.trim()
+                                : isSearching
+                                  ? searchTerm
+                                  : undefined
+                        }
                     />
                 </div>
+            </div>
+        );
+        if (!showFilterStrip) {
+            return emptyContainer;
+        }
+        return (
+            <div className="file-list-wrapper">
+                {renderFilterStrip()}
+                {emptyContainer}
             </div>
         );
     }
@@ -768,7 +1308,7 @@ const FileList = ({
         }
 
         // For single click, handle selection safely with MouseEvent
-        const isAlreadySelected = selectedItems.some(selected => selected.path === item.path);
+        const isAlreadySelected = selectedPathSet.has(item.path);
         const isShift = Boolean(e?.shiftKey || isShiftKeyPressed);
         const isCtrl = Boolean(e?.ctrlKey || e?.metaKey || isCtrlKeyPressed);
 
@@ -777,11 +1317,11 @@ const FileList = ({
             let anchor = lastSelectedIndex;
             if (anchor === -1 || anchor >= sortedItems.length) {
                 if (selectedItems.length > 0) {
-                    const found = sortedItems.findIndex(i => i.path === selectedItems[0].path);
-                    if (found !== -1) anchor = found;
+                    const found = itemIndexMap.get(selectedItems[0].path);
+                    if (found !== undefined) anchor = found;
                 } else if (focusedItem) {
-                    const found = sortedItems.findIndex(i => i.path === focusedItem.path);
-                    if (found !== -1) anchor = found;
+                    const found = itemIndexMap.get(focusedItem.path);
+                    if (found !== undefined) anchor = found;
                 }
             }
             if (anchor === -1 || anchor >= sortedItems.length) {
@@ -794,6 +1334,7 @@ const FileList = ({
 
             // Instant atomic selection update (no slow loops or deselection glitches)
             selectMultiple(itemsToSelect);
+            pointerFocusRef.current = true;
             setFocusedItem(item);
             if (lastSelectedIndex === -1) {
                 setLastSelectedIndex(anchor);
@@ -807,20 +1348,24 @@ const FileList = ({
                 selectMultiple([...selectedItems, item]);
             }
             setLastSelectedIndex(index);
+            pointerFocusRef.current = true;
             setFocusedItem(item);
         } else {
             // Single selection without modifiers (keeps selected item selected)
             selectMultiple([item]);
             setLastSelectedIndex(index);
+            pointerFocusRef.current = true;
             setFocusedItem(item);
         }
     };
 
     return (
         <div className="file-list-wrapper">
+            {renderFilterStrip()}
             <div
                 ref={containerRef}
                 className={`file-list-container view-mode-${viewMode.toLowerCase()} scrollable-content`}
+                onScroll={handleScroll}
                 onClick={handleContainerClick}
                 onContextMenu={handleContextMenu}
                 onDragOver={(e) => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; }}
@@ -962,11 +1507,17 @@ const FileList = ({
                 )}
 
                 {/* File list content */}
+                {sortedItems.length === 0 && Boolean(filterText.trim()) ? (
+                    <div className="file-filter-no-matches">
+                        <EmptyState type="no-results" searchTerm={filterText.trim()} />
+                    </div>
+                ) : (
                 <div
                     ref={listRef}
                     role="listbox"
                     aria-multiselectable="true"
                     className={`file-list view-mode-${viewMode.toLowerCase()} scrollable-content`}
+                    onScroll={handleScroll}
                 >
                     {groupedResult ? (
                         groupedResult.groups.map((group) => {
@@ -985,15 +1536,15 @@ const FileList = ({
                                     {!isCollapsed && (
                                         <div className={`file-group-items view-mode-${viewMode.toLowerCase()}`}>
                                             {group.items.map((item) => {
-                                                const flatIndex = sortedItems.findIndex((s) => s.path === item.path);
+                                                const flatIndex = itemIndexMap.get(item.path) ?? -1;
                                                 return (
                                                     <FileItem
                                                         key={item.path}
                                                         item={item}
                                                         viewMode={viewMode}
                                                         modifiedDateMode={modifiedDateMode}
-                                                        isSelected={selectedItems.some(selected => selected.path === item.path)}
-                                                        isFocused={focusedItem && focusedItem.path === item.path}
+                                                        isSelected={selectedPathSet.has(item.path)}
+                                                        isFocused={Boolean(focusedItem && focusedItem.path === item.path)}
                                                         onRefresh={onRefresh}
                                                         onClick={(e) => handleItemClick(e, item, flatIndex, false)}
                                                         onDoubleClick={(e) => handleItemClick(e, item, flatIndex, true)}
@@ -1007,22 +1558,42 @@ const FileList = ({
                             );
                         })
                     ) : (
-                        sortedItems.map((item, index) => (
-                            <FileItem
-                                key={item.path}
-                                item={item}
-                                viewMode={viewMode}
-                                modifiedDateMode={modifiedDateMode}
-                                isSelected={selectedItems.some(selected => selected.path === item.path)}
-                                isFocused={focusedItem && focusedItem.path === item.path}
-                                onRefresh={onRefresh}
-                                onClick={(e) => handleItemClick(e, item, index, false)}
-                                onDoubleClick={(e) => handleItemClick(e, item, index, true)}
-                                onContextMenu={handleContextMenu}
-                            />
-                        ))
+                        <>
+                            {virtualWindow.topSpacerHeight > 0 && (
+                                <div
+                                    className="file-list-virtual-spacer"
+                                    aria-hidden="true"
+                                    style={{ height: `${virtualWindow.topSpacerHeight}px` }}
+                                />
+                            )}
+                            {virtualWindow.items.map((item, offset) => {
+                                const index = virtualWindow.startIndex + offset;
+                                return (
+                                    <FileItem
+                                        key={item.path}
+                                        item={item}
+                                        viewMode={viewMode}
+                                        modifiedDateMode={modifiedDateMode}
+                                        isSelected={selectedPathSet.has(item.path)}
+                                        isFocused={Boolean(focusedItem && focusedItem.path === item.path)}
+                                        onRefresh={onRefresh}
+                                        onClick={(e) => handleItemClick(e, item, index, false)}
+                                        onDoubleClick={(e) => handleItemClick(e, item, index, true)}
+                                        onContextMenu={handleContextMenu}
+                                    />
+                                );
+                            })}
+                            {virtualWindow.bottomSpacerHeight > 0 && (
+                                <div
+                                    className="file-list-virtual-spacer"
+                                    aria-hidden="true"
+                                    style={{ height: `${virtualWindow.bottomSpacerHeight}px` }}
+                                />
+                            )}
+                        </>
                     )}
                 </div>
+                )}
             </div>
         </div>
     );

@@ -10,6 +10,7 @@
     background-color: var(--background-secondary);
     border-top: 1px solid var(--border);
     font-size: var(--font-size-xs);
+    font-variant-numeric: tabular-nums;
     color: var(--text-secondary);
     user-select: none;
 }
@@ -35,6 +36,7 @@
 .status-bar-selected {
     color: var(--text-primary);
     font-weight: var(--font-weight-medium);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
 }
 
@@ -45,12 +47,14 @@
 
 .status-bar-meta {
     color: var(--text-secondary);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
     flex-shrink: 0;
 }
 
 .status-bar-count {
     color: var(--text-tertiary);
+    font-variant-numeric: tabular-nums;
     white-space: nowrap;
     flex-shrink: 0;
 }

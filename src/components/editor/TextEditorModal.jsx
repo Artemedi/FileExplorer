@@ -3,6 +3,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useSftp } from '../../providers/SftpProvider';
 import { useTranslation } from '../../i18n';
 import { formatFileSize } from '../../utils/formatters';
+import { isArchivePath, parseArchivePath } from '../../utils/archivePaths';
 import { showConfirm, showError, showSuccess } from '../../utils/NotificationSystem';
 import './textEditorModal.css';
 
@@ -27,7 +28,9 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
 
     const textareaRef = useRef(null);
     const searchInputRef = useRef(null);
-    const isDirty = !isLargeReadonly && content !== originalContent;
+    const isArchiveEntry = Boolean(item?.path && isArchivePath(item.path));
+    const isReadOnly = isArchiveEntry || isLargeReadonly;
+    const isDirty = !isReadOnly && content !== originalContent;
     const isSftp = Boolean(item?.path && isSftpPath(item.path));
 
     const loadWindow = useCallback(async (targetItem, targetOffset = 0) => {
@@ -35,7 +38,26 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
         setIsLoading(true);
         setError('');
         try {
-            if (isSftpPath(targetItem.path)) {
+            if (isArchivePath(targetItem.path)) {
+                const parsed = parseArchivePath(targetItem.path);
+                if (!parsed || !parsed.innerPath) {
+                    setError('Invalid archive entry path');
+                    return;
+                }
+                const win = await invoke('read_archive_text_window', {
+                    archivePath: parsed.archivePath,
+                    entryPath: parsed.innerPath,
+                    offset: targetOffset,
+                    maxBytes: WINDOW_BYTES,
+                });
+                setContent(win.text || '');
+                setOriginalContent(win.text || '');
+                setIsLargeReadonly(true);
+                setTotalBytes(Number(win.total_bytes || 0));
+                setOffset(Number(win.offset || 0));
+                setBytesRead(Number(win.bytes_read || 0));
+                setEncoding(win.encoding || 'UTF-8');
+            } else if (isSftpPath(targetItem.path)) {
                 const text = await openSftpFile(targetItem.path);
                 if (text === null) {
                     setError(t('editor.loadError', 'Failed to read remote file'));
@@ -89,7 +111,7 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
     }, [isDirty, onClose, t]);
 
     const handleSave = useCallback(async () => {
-        if (!item?.path || isLargeReadonly || isSaving) return;
+        if (!item?.path || isReadOnly || isSaving) return;
         setIsSaving(true);
         try {
             if (isSftp) {
@@ -109,7 +131,7 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
         } finally {
             setIsSaving(false);
         }
-    }, [item?.path, isLargeReadonly, isSaving, isSftp, saveSftpFile, content, onSaved, t]);
+    }, [item?.path, isReadOnly, isSaving, isSftp, saveSftpFile, content, onSaved, t]);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -151,8 +173,8 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
 
     if (!isOpen || !item) return null;
 
-    const canPrevChunk = isLargeReadonly && offset > 0;
-    const canNextChunk = isLargeReadonly && offset + bytesRead < totalBytes;
+    const canPrevChunk = isReadOnly && offset > 0;
+    const canNextChunk = isReadOnly && offset + bytesRead < totalBytes;
     const pctPosition = totalBytes > 0 ? Math.round((offset / totalBytes) * 100) : 0;
 
     return (
@@ -173,7 +195,7 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
                         </span>
                         <span className="text-editor-meta">
                             {encoding} • {formatFileSize(totalBytes)} • {lineCount} lines
-                            {isLargeReadonly && (
+                            {isReadOnly && (
                                 <span className="text-editor-badge">
                                     {t('editor.largeReadonly', 'Read-only window')}
                                 </span>
@@ -193,7 +215,7 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
                         >
                             {t('common.search', 'Search')}
                         </button>
-                        {!isLargeReadonly && (
+                        {!isReadOnly && (
                             <button
                                 type="button"
                                 className="text-editor-btn primary"
@@ -231,7 +253,7 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
                     </div>
                 )}
 
-                {isLargeReadonly && (
+                {isReadOnly && (
                     <div className="text-editor-window-bar">
                         <button
                             type="button"
@@ -278,7 +300,7 @@ const TextEditorModal = ({ isOpen, item, onClose, onSaved }) => {
                             className="text-editor-textarea"
                             value={content}
                             onChange={(e) => setContent(e.target.value)}
-                            readOnly={isLargeReadonly}
+                            readOnly={isReadOnly}
                             spellCheck={false}
                         />
                     )}

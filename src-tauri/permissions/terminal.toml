@@ -4,6 +4,7 @@ description = "Application commands available only to the main Explorer window."
 commands.allow = [
   "open_file",
   "open_directory",
+  "get_directory_child_counts",
   "open_in_default_app",
   "open_with_dialog",
   "read_text_file_window",
@@ -12,10 +13,15 @@ commands.allow = [
   "create_file",
   "create_directory",
   "rename",
+  "bulk_rename_items",
   "move_to_trash",
+  "move_items_to_trash",
   "copy_file_or_dir",
   "zip",
   "unzip",
+  "list_archive_directory",
+  "read_archive_text_window",
+  "extract_archive_entries",
   "execute_command",
   "execute_command_improved",
   "execute_command_with_timeout",
@@ -120,6 +126,8 @@ commands.allow = [
   "clipboard_get_files",
   "clipboard_paste_virtual_files",
   "clipboard_sequence_number",
+  "control_operation",
+  "get_file_lockers",
 ]
 
 [[permission]]

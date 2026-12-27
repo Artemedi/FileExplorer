@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { useOperations } from '../../providers/OperationsProvider';
+import { isActiveOperationStatus, useOperations } from '../../providers/OperationsProvider';
 import { useTranslation } from '../../i18n';
 import { formatFileSize } from '../../utils/formatters';
 import './operationsIndicator.css';
@@ -13,6 +13,36 @@ function formatElapsed(startedAt, finishedAt, now) {
     const mins = Math.floor(secs / 60);
     const rem = secs % 60;
     return `${String(mins).padStart(2, '0')}:${String(rem).padStart(2, '0')}`;
+}
+
+/**
+ * Formats total elapsed duration (`finishedAt - startedAt`) on finished operation cards
+ * (e.g. `< 0.1s`, `1.8s` / `1.8 с`, `1m 05s` / `1 м 05 с`, `1h 02m`).
+ */
+export function formatCompletedDuration(startedAt, finishedAt, lang = 'en') {
+    if (typeof startedAt !== 'number' || typeof finishedAt !== 'number') {
+        return '';
+    }
+    const ms = Math.max(0, finishedAt - startedAt);
+    const isRu = String(lang || '').toLowerCase().startsWith('ru');
+
+    if (ms < 100) {
+        return isRu ? '< 0.1 с' : '< 0.1s';
+    }
+    if (ms < 60_000) {
+        const secs = (ms / 1000).toFixed(1);
+        return isRu ? `${secs} с` : `${secs}s`;
+    }
+    if (ms < 3_600_000) {
+        const totalSecs = Math.floor(ms / 1000);
+        const mins = Math.floor(totalSecs / 60);
+        const remSecs = String(totalSecs % 60).padStart(2, '0');
+        return isRu ? `${mins} м ${remSecs} с` : `${mins}m ${remSecs}s`;
+    }
+    const totalMins = Math.floor(ms / 60_000);
+    const hours = Math.floor(totalMins / 60);
+    const remMins = String(totalMins % 60).padStart(2, '0');
+    return isRu ? `${hours} ч ${remMins} м` : `${hours}h ${remMins}m`;
 }
 
 function getKindLabel(kind, t) {
@@ -53,27 +83,40 @@ function getKindGlyph(kind) {
     }
 }
 
+function getStatusOrderRank(status) {
+    if (status === 'running') return 0;
+    if (status === 'paused') return 1;
+    if (status === 'queued') return 2;
+    return 3;
+}
+
 const OperationsIndicator = () => {
     const {
         operations,
         activeOperations,
         completedOperations,
+        isSequentialQueue,
+        setIsSequentialQueue,
+        pauseOperation,
+        resumeOperation,
+        cancelOperation,
         dismissOperation,
         clearCompleted,
     } = useOperations();
-    const { t } = useTranslation();
+    const { t, language } = useTranslation();
     const [isOpen, setIsOpen] = useState(false);
     const [now, setNow] = useState(() => Date.now());
     const containerRef = useRef(null);
 
-    const hasRunning = activeOperations.length > 0;
+    const hasActive = activeOperations.length > 0;
+    const allPaused = hasActive && activeOperations.every((op) => op.status === 'paused');
     const hasErrors = completedOperations.some((op) => op.status === 'error');
 
     useEffect(() => {
-        if (!hasRunning || !isOpen) return;
+        if (!hasActive || !isOpen) return;
         const timer = setInterval(() => setNow(Date.now()), 1000);
         return () => clearInterval(timer);
-    }, [hasRunning, isOpen]);
+    }, [hasActive, isOpen]);
 
     useEffect(() => {
         if (!isOpen) return;
@@ -96,7 +139,7 @@ const OperationsIndicator = () => {
     }, [isOpen]);
 
     const aggregateProgress = useMemo(() => {
-        if (!hasRunning) return null;
+        if (!hasActive) return null;
         let done = 0;
         let total = 0;
         let hasDeterminate = false;
@@ -109,12 +152,15 @@ const OperationsIndicator = () => {
         }
         if (!hasDeterminate || total <= 0) return null;
         return Math.min(100, Math.max(0, Math.round((done / total) * 100)));
-    }, [hasRunning, activeOperations]);
+    }, [hasActive, activeOperations]);
 
     const orderedOperations = useMemo(() => {
         return [...operations].sort((a, b) => {
-            if (a.status === 'running' && b.status !== 'running') return -1;
-            if (a.status !== 'running' && b.status === 'running') return 1;
+            const rankDiff = getStatusOrderRank(a.status) - getStatusOrderRank(b.status);
+            if (rankDiff !== 0) return rankDiff;
+            if (a.status === 'queued' && b.status === 'queued') {
+                return (a.startedAt || 0) - (b.startedAt || 0);
+            }
             return (b.startedAt || 0) - (a.startedAt || 0);
         });
     }, [operations]);
@@ -128,7 +174,7 @@ const OperationsIndicator = () => {
             ? RING_CIRCUMFERENCE * (1 - aggregateProgress / 100)
             : RING_CIRCUMFERENCE * 0.68;
 
-    const pillLabel = hasRunning
+    const pillLabel = hasActive
         ? (aggregateProgress !== null
             ? `${activeOperations.length} • ${aggregateProgress}%`
             : `${activeOperations.length}`)
@@ -140,7 +186,7 @@ const OperationsIndicator = () => {
         <div className="operations-indicator" ref={containerRef}>
             <button
                 type="button"
-                className={`operations-pill ${hasRunning ? 'is-running' : hasErrors ? 'has-error' : 'is-done'} ${isOpen ? 'is-open' : ''}`}
+                className={`operations-pill ${hasActive ? (allPaused ? 'is-paused' : 'is-running') : hasErrors ? 'has-error' : 'is-done'} ${isOpen ? 'is-open' : ''}`}
                 onClick={() => setIsOpen((prev) => !prev)}
                 aria-expanded={isOpen}
                 aria-haspopup="true"
@@ -148,9 +194,9 @@ const OperationsIndicator = () => {
                 title={t('operations.title', 'Background operations')}
             >
                 <span className="operations-ring-wrap" aria-hidden="true">
-                    {hasRunning ? (
+                    {hasActive ? (
                         <svg
-                            className={`operations-ring ${aggregateProgress === null ? 'is-spinning' : ''}`}
+                            className={`operations-ring ${aggregateProgress === null && !allPaused ? 'is-spinning' : ''}`}
                             width="18"
                             height="18"
                             viewBox="0 0 18 18"
@@ -180,6 +226,11 @@ const OperationsIndicator = () => {
                     )}
                 </span>
                 <span className="operations-pill-text">{pillLabel}</span>
+                {isSequentialQueue && (
+                    <span className="operations-pill-queue-tag" aria-hidden="true">
+                        1×
+                    </span>
+                )}
                 <span className="operations-pill-chevron" aria-hidden="true">
                     {isOpen ? '▴' : '▾'}
                 </span>
@@ -194,32 +245,52 @@ const OperationsIndicator = () => {
                     <div className="operations-popover-header">
                         <div className="operations-popover-title">
                             <span>{t('operations.title', 'Operations')}</span>
-                            {hasRunning && (
+                            {hasActive && (
                                 <span className="operations-active-badge">
                                     {t('operations.activeCount', { count: activeOperations.length }, `${activeOperations.length} active`)}
                                 </span>
                             )}
                         </div>
-                        {completedOperations.length > 0 && (
+                        <div className="operations-popover-header-actions">
                             <button
                                 type="button"
-                                className="operations-clear-btn"
-                                onClick={clearCompleted}
+                                className={`operations-queue-toggle ${isSequentialQueue ? 'is-active' : ''}`}
+                                onClick={() => setIsSequentialQueue((prev) => !prev)}
+                                aria-pressed={isSequentialQueue}
+                                aria-label={t('operations.sequentialQueueLabel', 'Sequential queue (1×)')}
+                                title={t(
+                                    'operations.sequentialQueueHint',
+                                    '1× mode: run queued transfers strictly one at a time'
+                                )}
                             >
-                                {t('operations.clearCompleted', 'Clear completed')}
+                                1×
                             </button>
-                        )}
+                            {completedOperations.length > 0 && (
+                                <button
+                                    type="button"
+                                    className="operations-clear-btn"
+                                    onClick={clearCompleted}
+                                >
+                                    {t('operations.clearCompleted', 'Clear completed')}
+                                </button>
+                            )}
+                        </div>
                     </div>
 
                     <div className="operations-popover-list">
                         {orderedOperations.map((op) => {
+                            const isActive = isActiveOperationStatus(op.status);
                             const hasTotal = typeof op.bytesTotal === 'number' && op.bytesTotal > 0;
                             const pct = hasTotal
                                 ? Math.min(100, Math.max(0, Math.round(((op.bytesDone || 0) / op.bytesTotal) * 100)))
                                 : null;
                             const kindLabel = getKindLabel(op.kind, t);
-                            const subtitleText = op.error
-                                || (op.currentItem ? op.currentItem : op.subtitle);
+                            const subtitleText = op.status === 'cancelled'
+                                ? `${t('operations.statusCancelled', 'Cancelled')}${op.subtitle ? ` • ${op.subtitle}` : ''}`
+                                : (op.error || (op.currentItem ? op.currentItem : op.subtitle));
+                            const completedDuration = !isActive
+                                ? formatCompletedDuration(op.startedAt, op.finishedAt, language)
+                                : '';
 
                             return (
                                 <div
@@ -240,30 +311,86 @@ const OperationsIndicator = () => {
                                                 </div>
                                             )}
                                         </div>
-                                        {op.status === 'running' ? (
-                                            <span className="operation-row-metric">
-                                                {pct !== null
-                                                    ? `${pct}%`
-                                                    : formatElapsed(op.startedAt, op.finishedAt, now)}
-                                            </span>
-                                        ) : (
-                                            <button
-                                                type="button"
-                                                className="operation-dismiss-btn"
-                                                onClick={() => dismissOperation(op.id)}
-                                                aria-label={t('common.close', 'Close')}
-                                                title={t('common.close', 'Close')}
-                                            >
-                                                ✕
-                                            </button>
-                                        )}
+
+                                        <div className="operation-row-actions">
+                                            {op.status === 'running' && (
+                                                <span className="operation-row-metric">
+                                                    {pct !== null
+                                                        ? `${pct}%`
+                                                        : formatElapsed(op.startedAt, op.finishedAt, now)}
+                                                </span>
+                                            )}
+                                            {op.status === 'paused' && (
+                                                <span className="operation-row-metric is-paused">
+                                                    {pct !== null
+                                                        ? `${t('operations.statusPaused', 'Paused')} • ${pct}%`
+                                                        : t('operations.statusPaused', 'Paused')}
+                                                </span>
+                                            )}
+                                            {op.status === 'queued' && (
+                                                <span className="operation-row-metric is-queued">
+                                                    {t('operations.statusQueued', 'Queued')}
+                                                </span>
+                                            )}
+
+                                            {!isActive && completedDuration && (
+                                                <span className="operation-elapsed-badge">
+                                                    {completedDuration}
+                                                </span>
+                                            )}
+
+                                            {op.status === 'running' && (
+                                                <button
+                                                    type="button"
+                                                    className="operation-ctrl-btn"
+                                                    onClick={() => pauseOperation(op.id)}
+                                                    aria-label={t('operations.pause', 'Pause')}
+                                                    title={t('operations.pause', 'Pause')}
+                                                >
+                                                    ⏸
+                                                </button>
+                                            )}
+                                            {op.status === 'paused' && (
+                                                <button
+                                                    type="button"
+                                                    className="operation-ctrl-btn is-resume"
+                                                    onClick={() => resumeOperation(op.id)}
+                                                    aria-label={t('operations.resume', 'Resume')}
+                                                    title={t('operations.resume', 'Resume')}
+                                                >
+                                                    ▶
+                                                </button>
+                                            )}
+
+                                            {isActive ? (
+                                                <button
+                                                    type="button"
+                                                    className="operation-ctrl-btn is-cancel"
+                                                    onClick={() => cancelOperation(op.id)}
+                                                    aria-label={t('operations.cancel', 'Cancel')}
+                                                    title={t('operations.cancel', 'Cancel')}
+                                                >
+                                                    ✕
+                                                </button>
+                                            ) : (
+                                                <button
+                                                    type="button"
+                                                    className="operation-dismiss-btn"
+                                                    onClick={() => dismissOperation(op.id)}
+                                                    aria-label={t('common.close', 'Close')}
+                                                    title={t('common.close', 'Close')}
+                                                >
+                                                    ✕
+                                                </button>
+                                            )}
+                                        </div>
                                     </div>
 
-                                    {op.status === 'running' && (
+                                    {(op.status === 'running' || op.status === 'paused') && (
                                         <>
                                             <div className="operation-progress-track">
                                                 <div
-                                                    className={`operation-progress-bar ${pct === null ? 'is-indeterminate' : ''}`}
+                                                    className={`operation-progress-bar ${pct === null && op.status === 'running' ? 'is-indeterminate' : ''} ${op.status === 'paused' ? 'is-paused' : ''}`}
                                                     style={pct !== null ? { width: `${pct}%` } : undefined}
                                                 />
                                             </div>
@@ -279,7 +406,7 @@ const OperationsIndicator = () => {
                                                             ? `${(hasTotal || op.bytesDone > 0) ? ' • ' : ''}${op.itemsDone}${op.itemsTotal ? `/${op.itemsTotal}` : ''} ${t('common.items', 'items')}`
                                                             : ''}
                                                     </span>
-                                                    {op.speedBps > 0 && (
+                                                    {op.status === 'running' && op.speedBps > 0 && (
                                                         <span>{formatFileSize(op.speedBps)}/s</span>
                                                     )}
                                                 </div>

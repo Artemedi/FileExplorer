@@ -3,14 +3,17 @@ import FileIcon from './FileIcon';
 import { formatFileSize, getFileType } from '../../utils/formatters';
 import { formatModifiedByMode } from '../../utils/fileGrouping';
 import { middleEllipsis } from '../../utils/middleEllipsis';
-import { joinPath, normalizePath, getDirectoryPath } from '../../utils/pathUtils';
+import { joinPath, normalizePath, getDirectoryPath, getFileName } from '../../utils/pathUtils';
+import { isArchivePath, parseArchivePath } from '../../utils/archivePaths';
 import { invoke } from '@tauri-apps/api/core';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useContextMenu } from '../../providers/ContextMenuProvider';
 import { useSettings } from '../../providers/SettingsProvider';
 import { useOperations } from '../../providers/OperationsProvider';
+import { useTranslation } from '../../i18n';
 import { showError, showSuccess } from '../../utils/NotificationSystem';
+import { isOperationCancelledError } from '../../utils/fileLockUtils';
 import './fileItem.css';
 
 const isSameOrChildPath = (sourcePath, targetDirPath) => {
@@ -54,9 +57,11 @@ const FileItem = ({
     const { clipboard } = useContextMenu();
     const { settings } = useSettings();
     const { startOperation, finishOperation } = useOperations();
+    const { t } = useTranslation();
     const [isDragOver, setIsDragOver] = useState(false);
 
     const isDirectory = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
+    const isArchiveItem = Boolean(item?.path && isArchivePath(item.path));
     const showExtensions = settings?.show_file_extensions !== false;
     const displayName = (() => {
         if (isDirectory || showExtensions) return item.name;
@@ -107,7 +112,11 @@ const FileItem = ({
         if (isDirectory) {
             e.preventDefault();
             e.stopPropagation();
-            e.dataTransfer.dropEffect = 'copy';
+            if (isArchiveItem) {
+                if (e.dataTransfer) e.dataTransfer.dropEffect = 'none';
+                return;
+            }
+            if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
             setIsDragOver(true);
         }
     };
@@ -124,11 +133,52 @@ const FileItem = ({
         e.stopPropagation();
         setIsDragOver(false);
 
+        if (isArchiveItem) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
+            return;
+        }
+
         try {
             const raw = e.dataTransfer?.getData('application/json');
             if (raw) {
                 const source = JSON.parse(raw);
                 if (source && source.path) {
+                    if (isArchivePath(source.path)) {
+                        if (item.path.startsWith('sftp:')) {
+                            showError('Extracting archive entries directly to SFTP is not supported');
+                            return;
+                        }
+                        const archParsed = parseArchivePath(source.path);
+                        if (archParsed && archParsed.innerPath) {
+                            const title = source.name || getFileName(source.path);
+                            const opId = startOperation({
+                                kind: 'archive',
+                                title,
+                                subtitle: `→ ${item.name}`,
+                                itemsTotal: 1,
+                            });
+                            try {
+                                await invoke('extract_archive_entries', {
+                                    archivePath: archParsed.archivePath,
+                                    entryPaths: [archParsed.innerPath],
+                                    destinationDir: item.path,
+                                    overwrite: false,
+                                    ...(opId ? { operationId: opId } : {}),
+                                });
+                                finishOperation(opId, 'done');
+                            } catch (extErr) {
+                                if (isOperationCancelledError(extErr)) {
+                                    finishOperation(opId, 'cancelled');
+                                    return;
+                                }
+                                finishOperation(opId, 'error', extErr?.message || extErr);
+                                throw extErr;
+                            }
+                            showSuccess(`Extracted into ${item.name}`);
+                            refreshTarget();
+                        }
+                        return;
+                    }
                     if (isSameOrChildPath(source.path, item.path)) {
                         return;
                     }
@@ -157,6 +207,10 @@ const FileItem = ({
                         });
                         finishOperation(opId, 'done');
                     } catch (dropErr) {
+                        if (isOperationCancelledError(dropErr)) {
+                            finishOperation(opId, 'cancelled');
+                            return;
+                        }
                         finishOperation(opId, 'error', dropErr?.message || dropErr);
                         throw dropErr;
                     }
@@ -192,6 +246,10 @@ const FileItem = ({
                         finishOperation(opId, 'done');
                         count++;
                     } catch (err) {
+                        if (isOperationCancelledError(err)) {
+                            finishOperation(opId, 'cancelled');
+                            continue;
+                        }
                         finishOperation(opId, 'error', err?.message || err);
                         console.error('File drop copy failed:', err);
                         showError(`Failed to copy ${f.name}: ${err?.message || err}`);

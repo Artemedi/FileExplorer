@@ -1,0 +1,145 @@
+.file-lockers-body {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+}
+
+.file-lockers-alert {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm, 6px);
+    border: 1px solid var(--error, #dc2626);
+    background-color: rgba(220, 38, 38, 0.1);
+    color: var(--text-primary);
+    font-size: var(--font-size-xs, 12px);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.file-lockers-alert-title {
+    font-weight: var(--font-weight-semibold, 600);
+    color: var(--error, #ef4444);
+}
+
+.file-lockers-alert-detail {
+    color: var(--text-secondary);
+    word-break: break-word;
+}
+
+.file-lockers-targets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+}
+
+.file-lockers-target-chip {
+    max-width: 100%;
+    padding: 3px 8px;
+    border-radius: var(--radius-xs, 4px);
+    background-color: var(--background-secondary);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.file-lockers-state {
+    padding: 20px 14px;
+    border-radius: var(--radius-sm, 6px);
+    background-color: var(--background-secondary);
+    border: 1px solid var(--border);
+    text-align: center;
+    font-size: var(--font-size-sm, 13px);
+    color: var(--text-secondary);
+}
+
+.file-lockers-state.is-free {
+    border-color: var(--success, #16a34a);
+    color: var(--text-primary);
+}
+
+.file-lockers-state.is-error {
+    border-color: var(--error, #dc2626);
+    color: var(--error, #ef4444);
+}
+
+.file-lockers-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 320px;
+    overflow-y: auto;
+}
+
+.file-locker-card {
+    padding: 10px 12px;
+    border-radius: var(--radius-sm, 6px);
+    background-color: var(--background-secondary);
+    border: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.file-locker-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.file-locker-name {
+    font-size: var(--font-size-sm, 13px);
+    font-weight: var(--font-weight-semibold, 600);
+    color: var(--text-primary);
+    word-break: break-word;
+}
+
+.file-locker-badges {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.file-locker-pid,
+.file-locker-type {
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 11px;
+    font-weight: var(--font-weight-medium, 500);
+    font-variant-numeric: tabular-nums;
+}
+
+.file-locker-pid {
+    background-color: var(--accent-surface, rgba(6, 114, 239, 0.14));
+    color: var(--accent, #3b82f6);
+    font-family: var(--font-mono, monospace);
+}
+
+.file-locker-type {
+    background-color: var(--surface);
+    border: 1px solid var(--border);
+    color: var(--text-secondary);
+}
+
+.file-locker-paths-label {
+    font-size: 11px;
+    color: var(--text-tertiary);
+}
+
+.file-locker-paths {
+    margin: 0;
+    padding-left: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    font-family: var(--font-mono, monospace);
+    font-size: 11px;
+    color: var(--text-secondary);
+    word-break: break-all;
+}

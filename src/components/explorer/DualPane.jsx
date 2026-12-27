@@ -5,10 +5,25 @@ import { useHistory } from '../../providers/HistoryProvider';
 import { useSettings } from '../../providers/SettingsProvider';
 import { useSftp } from '../../providers/SftpProvider';
 import { useOperations } from '../../providers/OperationsProvider';
+import { useUndo } from '../../providers/UndoProvider';
 import { useTranslation } from '../../i18n';
-import { getDirectoryPath, isRootPath, joinPath, normalizePath } from '../../utils/pathUtils';
+import { getDirectoryPath, getFileName, isRootPath, joinPath, normalizePath, disambiguateCopyEntryName } from '../../utils/pathUtils';
+import {
+    isArchivePath,
+    parseArchivePath,
+    buildArchivePath,
+    getArchiveParentPath,
+    isBrowsableArchiveFile,
+} from '../../utils/archivePaths';
 import { showSuccess, showError, showConfirm, showInfo } from '../../utils/NotificationSystem';
 import { requestConflictResolution } from '../../utils/conflictResolver';
+import { formatErrorMessage } from '../../utils/formatters';
+import {
+    isFileSharingViolationError,
+    isOperationCancelledError,
+    isWindowsPlatform,
+    openFileLockersModal,
+} from '../../utils/fileLockUtils';
 import FileList from './FileList';
 import { ExplorerTabsContext } from '../tabs/TabManager';
 import './dualPane.css';
@@ -18,6 +33,27 @@ const isSameNormalizedPath = (pathA, pathB, isSftp) => {
     const normB = normalizePath(pathB);
     if (!normA || !normB) return false;
     return isSftp ? normA === normB : normA.toLowerCase() === normB.toLowerCase();
+};
+
+const patchDirectoryChildCounts = (prev, counts) => {
+    if (!prev || !Array.isArray(prev.directories) || !counts || typeof counts !== 'object') {
+        return prev;
+    }
+    let changed = false;
+    const nextDirectories = prev.directories.map((dir) => {
+        if (dir && Object.prototype.hasOwnProperty.call(counts, dir.path)) {
+            const pair = counts[dir.path];
+            if (Array.isArray(pair) && pair.length >= 2) {
+                const [sub_file_count, sub_dir_count] = pair;
+                if (dir.sub_file_count !== sub_file_count || dir.sub_dir_count !== sub_dir_count) {
+                    changed = true;
+                    return { ...dir, sub_file_count, sub_dir_count };
+                }
+            }
+        }
+        return dir;
+    });
+    return changed ? { ...prev, directories: nextDirectories } : prev;
 };
 
 /**
@@ -114,7 +150,8 @@ const DualPane = ({
     const paneHasDataRef = useRef({ left: false, right: false });
     const { settings } = useSettings();
     const { isSftpPath, loadSftpDirectory, copySftpItem, moveSftpItem, deleteSftpItem, downloadSftpItem, uploadSftpItem } = useSftp();
-    const { startOperation, finishOperation } = useOperations();
+    const { startOperation, finishOperation, runQueuedOrImmediate } = useOperations();
+    const { pushUndo } = useUndo();
     const { t } = useTranslation();
 
     const [activePane, setActivePane] = useState('left');
@@ -224,10 +261,39 @@ const DualPane = ({
                     if (activeNavigationRef.current === navigation) activeNavigationRef.current = null;
                 }
             }
-            const parsed = isSftpPath(path)
-                ? await loadSftpDirectory(path, { isCurrent, updateActiveState: false })
-                : JSON.parse(await invoke('open_directory', { path }));
-            if (isCurrent() && parsed) commitPaneData(pane, path, filterData(parsed));
+            const archiveVirtual = isArchivePath(path);
+            const localPath = !isSftpPath(path) && !archiveVirtual;
+            const parsed = archiveVirtual
+                ? (() => {
+                    const archParts = parseArchivePath(path);
+                    return archParts
+                        ? invoke('list_archive_directory', {
+                            archivePath: archParts.archivePath,
+                            innerPath: archParts.innerPath,
+                        }).then((raw) => JSON.parse(raw))
+                        : null;
+                })()
+                : (!localPath
+                    ? loadSftpDirectory(path, { isCurrent, updateActiveState: false })
+                    : invoke('open_directory', { path, skipChildCounts: true }).then((raw) => JSON.parse(raw)));
+            const resolvedData = await parsed;
+            if (isCurrent() && resolvedData) {
+                commitPaneData(pane, path, filterData(resolvedData));
+                if (localPath && Array.isArray(resolvedData.directories) && resolvedData.directories.length > 0) {
+                    const dirPaths = resolvedData.directories.map((d) => d?.path).filter(Boolean);
+                    if (dirPaths.length > 0) {
+                        Promise.resolve(invoke('get_directory_child_counts', { paths: dirPaths }))
+                            .then((counts) => {
+                                const currentPanePath = pane === 'left' ? leftPathRef.current : rightPathRef.current;
+                                if (!isCurrent() || currentPanePath !== path) return;
+                                if (!counts || typeof counts !== 'object') return;
+                                const setPaneData = pane === 'left' ? setLeftDirData : setRightDirData;
+                                setPaneData((prev) => patchDirectoryChildCounts(prev, counts));
+                            })
+                            .catch(() => null);
+                    }
+                }
+            }
         } catch (err) {
             if (isCurrent()) {
                 console.error(`Failed to load directory ${path} in ${pane} pane:`, err);
@@ -262,13 +328,31 @@ const DualPane = ({
         if (navigation && navigation.requestId === getDirectoryRequestId?.()) return;
         if (activePane !== activePaneRef.current) return;
         const pane = activePane;
+        const currentPanePath = pane === 'left' ? leftPathRef.current : rightPathRef.current;
         committedPaneRef.current = pane;
-        // A background read begun before this pane became active is obsolete.
-        ++paneRequestsRef.current[pane];
+        // A background read begun before this pane became active (or for another path) is obsolete;
+        // keep generation intact when currentDirData merely updates hidden filter or child counts.
+        if (currentPanePath !== currentPath || !paneHasDataRef.current[pane]) {
+            ++paneRequestsRef.current[pane];
+        }
         if (pane === 'left') setLeftLoading(false);
         else setRightLoading(false);
         commitPaneData(pane, currentPath, currentDirData);
     }, [scope, ready, activePane, currentPath, currentDirData, getLoadedDirectoryPath, getDirectoryRequestId, commitPaneData]);
+
+    // Refresh both DualPane directories when a global Undo operation completes
+    useEffect(() => {
+        const handleUndoCompleted = () => {
+            if (!ready) return;
+            const inactive = activePaneRef.current === 'left' ? 'right' : 'left';
+            const inactivePath = inactive === 'left' ? leftPathRef.current : rightPathRef.current;
+            if (inactivePath) {
+                loadPaneDirectory(inactive, inactivePath, false);
+            }
+        };
+        window.addEventListener('explr-undo-completed', handleUndoCompleted);
+        return () => window.removeEventListener('explr-undo-completed', handleUndoCompleted);
+    }, [ready, loadPaneDirectory]);
 
     const selectPane = useCallback((pane) => {
         if (activePaneRef.current === pane) return false;
@@ -317,6 +401,10 @@ const DualPane = ({
 
         const targetDir = targetPane === 'left' ? leftPath : rightPath;
         if (!targetDir) return;
+        if (isArchivePath(targetDir)) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
+            return;
+        }
         const refresh = captureRefresh(targetPane, targetDir);
 
         try {
@@ -324,6 +412,43 @@ const DualPane = ({
             if (raw) {
                 const source = JSON.parse(raw);
                 if (source && source.path) {
+                    if (isArchivePath(source.path)) {
+                        if (isSftpPath(targetDir)) {
+                            showError('Extracting archive entries directly to SFTP is not supported');
+                            return;
+                        }
+                        const archParsed = parseArchivePath(source.path);
+                        if (archParsed && archParsed.innerPath) {
+                            const opId = startOperation({
+                                kind: 'archive',
+                                title: source.name || getFileName(source.path),
+                                subtitle: `→ ${targetDir}`,
+                                itemsTotal: 1,
+                            });
+                            try {
+                                await runQueuedOrImmediate(opId, () =>
+                                    invoke('extract_archive_entries', {
+                                        archivePath: archParsed.archivePath,
+                                        entryPaths: [archParsed.innerPath],
+                                        destinationDir: targetDir,
+                                        overwrite: false,
+                                        ...(opId ? { operationId: opId } : {}),
+                                    })
+                                );
+                                finishOperation(opId, 'done');
+                            } catch (extErr) {
+                                if (isOperationCancelledError(extErr)) {
+                                    finishOperation(opId, 'cancelled');
+                                    return;
+                                }
+                                finishOperation(opId, 'error', extErr?.message || extErr);
+                                throw extErr;
+                            }
+                            showSuccess(`${t('common.success')}: ${source.name}`);
+                            refresh();
+                        }
+                        return;
+                    }
                     const dest = joinPath(targetDir, source.name);
                     const sourceIsSftp = isSftpPath(source.path);
                     const destIsSftp = isSftpPath(dest);
@@ -349,13 +474,19 @@ const DualPane = ({
                                 itemsTotal: 1,
                             });
                             try {
-                                await invoke('copy_file_or_dir', {
-                                    sourcePath: source.path,
-                                    destinationPath: dest,
-                                    ...(opId ? { operationId: opId } : {}),
-                                });
+                                await runQueuedOrImmediate(opId, () =>
+                                    invoke('copy_file_or_dir', {
+                                        sourcePath: source.path,
+                                        destinationPath: dest,
+                                        ...(opId ? { operationId: opId } : {}),
+                                    })
+                                );
                                 finishOperation(opId, 'done');
                             } catch (copyErr) {
+                                if (isOperationCancelledError(copyErr)) {
+                                    finishOperation(opId, 'cancelled');
+                                    return;
+                                }
                                 finishOperation(opId, 'error', copyErr?.message || copyErr);
                                 throw copyErr;
                             }
@@ -391,21 +522,29 @@ const DualPane = ({
                                 itemsTotal: 1,
                             });
                             try {
-                                await invoke('copy_file_or_dir', {
-                                    sourcePath: f.path,
-                                    destinationPath: dest,
-                                    ...(opId ? { operationId: opId } : {}),
-                                });
+                                await runQueuedOrImmediate(opId, () =>
+                                    invoke('copy_file_or_dir', {
+                                        sourcePath: f.path,
+                                        destinationPath: dest,
+                                        ...(opId ? { operationId: opId } : {}),
+                                    })
+                                );
                                 finishOperation(opId, 'done');
                                 count++;
                             } catch (err) {
+                                if (isOperationCancelledError(err)) {
+                                    finishOperation(opId, 'cancelled');
+                                    continue;
+                                }
                                 finishOperation(opId, 'error', err?.message || err);
                                 throw err;
                             }
                         }
                     } catch (err) {
-                        console.error('File drop copy failed:', err);
-                        showError(`${t('common.error')}: ${f.name}`);
+                        if (!isOperationCancelledError(err)) {
+                            console.error('File drop copy failed:', err);
+                            showError(`${t('common.error')}: ${f.name}`);
+                        }
                     }
                 }
             }
@@ -419,12 +558,28 @@ const DualPane = ({
     // Up directory navigation
     const handleGoUp = useCallback((pane) => {
         const current = pane === 'left' ? leftPathRef.current : rightPathRef.current;
-        if (!current || isRootPath(current)) return;
+        if (!current) return;
+        if (isArchivePath(current)) {
+            const parent = getArchiveParentPath(current);
+            if (parent && parent !== current) {
+                loadPaneDirectory(pane, parent, activePaneRef.current === pane);
+            }
+            return;
+        }
+        if (isRootPath(current)) return;
         const parent = getDirectoryPath(current);
         if (parent && parent !== current) {
             loadPaneDirectory(pane, parent, activePaneRef.current === pane);
         }
     }, [loadPaneDirectory]);
+
+    const handlePaneOpenFile = useCallback((pane, filePath) => {
+        if (filePath && !isSftpPath(filePath) && !isArchivePath(filePath) && isBrowsableArchiveFile(getFileName(filePath))) {
+            loadPaneDirectory(pane, buildArchivePath(filePath, ''), activePaneRef.current === pane);
+            return;
+        }
+        openFile(filePath);
+    }, [isSftpPath, loadPaneDirectory, openFile]);
 
     // Swap both snapshots only after the new active directory commits.
     const handleSwapPanes = () => {
@@ -457,10 +612,15 @@ const DualPane = ({
         loadPaneDirectory(targetPane, sourcePath, false);
     };
 
-    // Copy to opposite pane
+    // Copy to opposite pane (or extract from archive to local opposite pane)
     const handleCopyToOpposite = async () => {
         const isLeft = activePane === 'left';
-        const sourceItems = isLeft ? leftSelected : rightSelected;
+        const rawSelected = isLeft ? leftSelected : rightSelected;
+        const focused = isLeft ? leftFocused : rightFocused;
+        const sourceDir = isLeft ? leftPath : rightPath;
+        const sourceItems = isArchivePath(sourceDir) && (!rawSelected || rawSelected.length === 0) && focused
+            ? [focused]
+            : rawSelected;
         const targetDir = isLeft ? rightPath : leftPath;
         const targetData = isLeft ? rightDirData : leftDirData;
         const targetPane = isLeft ? 'right' : 'left';
@@ -471,19 +631,104 @@ const DualPane = ({
             return;
         }
 
-        const existingTargetNames = new Set([
-            ...(targetData?.directories || []).map(d => d.name.toLowerCase()),
-            ...(targetData?.files || []).map(f => f.name.toLowerCase()),
+        if (isArchivePath(targetDir)) {
+            showError(t('archive.readOnly', 'Archives are read-only'));
+            return;
+        }
+
+        if (isArchivePath(sourceDir)) {
+            if (isSftpPath(targetDir)) {
+                showError('Extracting archive entries directly to SFTP is not supported');
+                return;
+            }
+            const parsedArch = parseArchivePath(sourceDir);
+            const entryPaths = sourceItems
+                .map((item) => parseArchivePath(item.path)?.innerPath)
+                .filter(Boolean);
+            if (!parsedArch || entryPaths.length === 0) return;
+
+            const opId = startOperation({
+                kind: 'archive',
+                title: sourceItems.length === 1
+                    ? sourceItems[0].name
+                    : `${sourceItems.length} ${t('common.items')}`,
+                subtitle: `→ ${targetDir}`,
+                itemsTotal: sourceItems.length,
+            });
+            try {
+                await runQueuedOrImmediate(opId, () =>
+                    invoke('extract_archive_entries', {
+                        archivePath: parsedArch.archivePath,
+                        entryPaths,
+                        destinationDir: targetDir,
+                        overwrite: false,
+                        ...(opId ? { operationId: opId } : {}),
+                    })
+                );
+                finishOperation(opId, 'done');
+                showSuccess(`${t('common.success')}: ${entryPaths.length} ${t('common.items')}`);
+                refresh();
+            } catch (e) {
+                if (isOperationCancelledError(e)) {
+                    finishOperation(opId, 'cancelled');
+                    return;
+                }
+                finishOperation(opId, 'error', e?.message || e);
+                console.error('Archive extraction failed:', e);
+                showError(`${t('common.error')}: ${e?.message || e}`);
+            }
+            return;
+        }
+
+        let freshTargetData = targetData;
+        if (!isSftpPath(targetDir)) {
+            try {
+                const rawTarget = await invoke('open_directory', {
+                    path: targetDir,
+                    skipChildCounts: true,
+                });
+                const parsedTarget = rawTarget ? JSON.parse(rawTarget) : null;
+                if (
+                    parsedTarget &&
+                    ((parsedTarget.directories && parsedTarget.directories.length > 0) ||
+                        (parsedTarget.files && parsedTarget.files.length > 0) ||
+                        !targetData)
+                ) {
+                    freshTargetData = parsedTarget;
+                }
+            } catch {
+                freshTargetData = targetData;
+            }
+        }
+
+        const existingTargetDirNames = new Set(
+            (freshTargetData?.directories || []).map((d) => d.name.toLowerCase())
+        );
+        const existingTargetFileNames = new Set(
+            (freshTargetData?.files || []).map((f) => f.name.toLowerCase())
+        );
+        const preExistingLowerNames = new Set([
+            ...existingTargetDirNames,
+            ...existingTargetFileNames,
         ]);
+        const claimedLowerNames = new Set(preExistingLowerNames);
 
         let copied = 0;
+        const createdLocalCopies = [];
 
         for (const item of sourceItems) {
             try {
                 let dest = joinPath(targetDir, item.name);
                 const isSftp = isSftpPath(item.path) || isSftpPath(dest);
                 const isSameLoc = isSameNormalizedPath(item.path, dest, isSftp);
-                const existsInTarget = isSameLoc || existingTargetNames.has(item.name.toLowerCase());
+                const lowerItemName = item.name.toLowerCase();
+                const existsAsDir = existingTargetDirNames.has(lowerItemName);
+                const existsAsFile = existingTargetFileNames.has(lowerItemName);
+                const existsInTarget =
+                    isSameLoc || existsAsDir || existsAsFile || claimedLowerNames.has(lowerItemName);
+                const itemIsDir = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
+                let shouldAtomicOverwrite = false;
+                let wasReplaceTrash = false;
 
                 if (existsInTarget && !isSftp) {
                     const resolution = await requestConflictResolution({
@@ -496,11 +741,21 @@ const DualPane = ({
                         continue;
                     }
                     if (resolution.action === 'replace') {
-                        await invoke('move_to_trash', { path: dest }).catch(() => {});
+                        if ((existsAsDir && !itemIsDir) || (existsAsFile && itemIsDir)) {
+                            await invoke('move_to_trash', { path: dest }).catch(() => {});
+                            wasReplaceTrash = true;
+                        } else {
+                            shouldAtomicOverwrite = true;
+                        }
                     } else if (resolution.action === 'rename_new') {
                         const custom = (resolution.customName || '').trim();
                         if (!custom) continue;
-                        dest = joinPath(targetDir, custom);
+                        const uniqueCustom = disambiguateCopyEntryName(
+                            custom,
+                            claimedLowerNames,
+                            itemIsDir
+                        );
+                        dest = joinPath(targetDir, uniqueCustom);
                     } else if (resolution.action === 'rename_original') {
                         const origNew = (resolution.customName || '').trim();
                         if (!origNew) continue;
@@ -508,6 +763,13 @@ const DualPane = ({
                             oldPath: dest,
                             newPath: joinPath(targetDir, origNew),
                         });
+                        preExistingLowerNames.delete(lowerItemName);
+                        claimedLowerNames.delete(lowerItemName);
+                        existingTargetDirNames.delete(lowerItemName);
+                        existingTargetFileNames.delete(lowerItemName);
+                        const origLower = origNew.toLowerCase();
+                        preExistingLowerNames.add(origLower);
+                        claimedLowerNames.add(origLower);
                     }
                 } else if (isSameLoc) {
                     continue;
@@ -517,13 +779,16 @@ const DualPane = ({
                 const destIsSftp = isSftpPath(dest);
                 if (sourceIsSftp || destIsSftp) {
                     if (sourceIsSftp && destIsSftp) {
-                        const ok = await copySftpItem(item.path, dest, Boolean(item.isDirectory));
+                        const ok = await copySftpItem(item.path, dest, itemIsDir);
                         if (ok) copied++;
                     } else if (sourceIsSftp && !destIsSftp) {
-                        const ok = await downloadSftpItem(item.path, dest, Boolean(item.isDirectory));
-                        if (ok) copied++;
+                        const ok = await downloadSftpItem(item.path, dest, itemIsDir);
+                        if (ok) {
+                            claimedLowerNames.add(getFileName(dest).toLowerCase());
+                            copied++;
+                        }
                     } else {
-                        const ok = await uploadSftpItem(item.path, dest, Boolean(item.isDirectory));
+                        const ok = await uploadSftpItem(item.path, dest, itemIsDir);
                         if (ok) copied++;
                     }
                 } else {
@@ -534,25 +799,51 @@ const DualPane = ({
                         itemsTotal: 1,
                     });
                     try {
-                        await invoke('copy_file_or_dir', {
-                            sourcePath: item.path,
-                            destinationPath: dest,
-                            ...(opId ? { operationId: opId } : {}),
-                        });
+                        await runQueuedOrImmediate(opId, () =>
+                            invoke('copy_file_or_dir', {
+                                sourcePath: item.path,
+                                destinationPath: dest,
+                                ...(opId ? { operationId: opId } : {}),
+                                ...(shouldAtomicOverwrite ? { overwrite: true } : {}),
+                            })
+                        );
                         finishOperation(opId, 'done');
+                        const finalCreatedLower = getFileName(dest).toLowerCase();
+                        if (
+                            !shouldAtomicOverwrite &&
+                            !wasReplaceTrash &&
+                            !preExistingLowerNames.has(finalCreatedLower)
+                        ) {
+                            createdLocalCopies.push(dest);
+                        }
+                        claimedLowerNames.add(finalCreatedLower);
+                        if (itemIsDir) {
+                            existingTargetDirNames.add(finalCreatedLower);
+                        } else {
+                            existingTargetFileNames.add(finalCreatedLower);
+                        }
                         copied++;
                     } catch (copyErr) {
+                        if (isOperationCancelledError(copyErr)) {
+                            finishOperation(opId, 'cancelled');
+                            continue;
+                        }
                         finishOperation(opId, 'error', copyErr?.message || copyErr);
                         throw copyErr;
                     }
                 }
             } catch (e) {
-                console.error('Copy failed:', e);
-                showError(`${t('common.error')}: ${item.name}`);
+                if (!isOperationCancelledError(e)) {
+                    console.error('Copy failed:', e);
+                    showError(`${t('common.error')}: ${item.name}`);
+                }
             }
         }
 
         if (copied > 0) {
+            if (createdLocalCopies.length > 0) {
+                pushUndo({ type: 'copy', createdPaths: createdLocalCopies });
+            }
             showSuccess(`${t('common.success')}: ${copied} ${t('common.items')}`);
             refresh();
         }
@@ -564,6 +855,9 @@ const DualPane = ({
         const sourceItems = isLeft ? leftSelected : rightSelected;
         const targetDir = isLeft ? rightPath : leftPath;
         const sourceDir = isLeft ? leftPath : rightPath;
+        if (isArchivePath(sourceDir) || isArchivePath(targetDir)) {
+            return;
+        }
         const targetPane = isLeft ? 'right' : 'left';
         const sourcePane = activePane;
         const refreshTarget = captureRefresh(targetPane, targetDir);
@@ -580,6 +874,7 @@ const DualPane = ({
         }
 
         let moved = 0;
+        const movedLocalPairs = [];
 
         for (const item of sourceItems) {
             try {
@@ -616,29 +911,41 @@ const DualPane = ({
                         try {
                             await invoke('rename', { oldPath: item.path, newPath: dest });
                         } catch (_) {
-                            await invoke('copy_file_or_dir', {
-                                sourcePath: item.path,
-                                destinationPath: dest,
-                                ...(opId ? { operationId: opId } : {}),
-                            });
+                            await runQueuedOrImmediate(opId, () =>
+                                invoke('copy_file_or_dir', {
+                                    sourcePath: item.path,
+                                    destinationPath: dest,
+                                    ...(opId ? { operationId: opId } : {}),
+                                })
+                            );
                             if (!isSameNormalizedPath(item.path, dest, false)) {
                                 await invoke('move_to_trash', { path: item.path });
                             }
                         }
                         finishOperation(opId, 'done');
+                        movedLocalPairs.push({ fromPath: item.path, toPath: dest });
                         moved++;
                     } catch (moveErr) {
+                        if (isOperationCancelledError(moveErr)) {
+                            finishOperation(opId, 'cancelled');
+                            continue;
+                        }
                         finishOperation(opId, 'error', moveErr?.message || moveErr);
                         throw moveErr;
                     }
                 }
             } catch (e) {
-                console.error('Move failed:', e);
-                showError(`${t('common.error')}: ${item.name}`);
+                if (!isOperationCancelledError(e)) {
+                    console.error('Move failed:', e);
+                    showError(`${t('common.error')}: ${item.name}`);
+                }
             }
         }
 
         if (moved > 0) {
+            if (movedLocalPairs.length > 0) {
+                pushUndo({ type: 'move', moves: movedLocalPairs });
+            }
             showSuccess(`${t('common.success')}: ${moved} ${t('common.items')}`);
             refreshTarget();
             refreshSource();
@@ -648,10 +955,11 @@ const DualPane = ({
     // Delete selected items in active pane
     const handleDeleteSelected = async () => {
         const isLeft = activePane === 'left';
+        const currentDir = isLeft ? leftPath : rightPath;
+        if (isArchivePath(currentDir)) return;
         const rawItems = isLeft ? leftSelected : rightSelected;
         const focused = isLeft ? leftFocused : rightFocused;
         const sourceItems = (rawItems && rawItems.length > 0) ? rawItems : (focused ? [focused] : []);
-        const currentDir = isLeft ? leftPath : rightPath;
         const refresh = captureRefresh(activePane, currentDir);
 
         if (!sourceItems || sourceItems.length === 0) return;
@@ -667,31 +975,73 @@ const DualPane = ({
         if (!shouldDelete) return;
 
         let deleted = 0;
-        for (const item of sourceItems) {
+        const sftpItems = sourceItems.filter((item) => isSftpPath(item.path));
+        const localItems = sourceItems.filter((item) => !isSftpPath(item.path));
+
+        for (const item of sftpItems) {
             try {
-                if (isSftpPath(item.path)) {
-                    const itemIsDir = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
-                    const ok = await deleteSftpItem(item.path, itemIsDir);
-                    if (ok) deleted++;
-                } else {
-                    const opId = startOperation({
-                        kind: 'delete',
-                        title: item.name,
-                        subtitle: currentDir || '',
-                        itemsTotal: 1,
-                    });
-                    try {
-                        await invoke('move_to_trash', { path: item.path });
-                        finishOperation(opId, 'done');
-                        deleted++;
-                    } catch (delErr) {
-                        finishOperation(opId, 'error', delErr?.message || delErr);
-                        throw delErr;
-                    }
-                }
+                const itemIsDir = Boolean(item.isDirectory || item.is_directory || 'sub_file_count' in item);
+                const ok = await deleteSftpItem(item.path, itemIsDir);
+                if (ok) deleted++;
             } catch (err) {
+                console.error('Failed to delete SFTP item:', err);
+                showError(`${t('common.error')}: ${item.name}`);
+            }
+        }
+
+        if (localItems.length === 1) {
+            const item = localItems[0];
+            const opId = startOperation({
+                kind: 'delete',
+                title: item.name,
+                subtitle: currentDir || '',
+                itemsTotal: 1,
+            });
+            try {
+                await invoke('move_to_trash', { path: item.path });
+                finishOperation(opId, 'done');
+                deleted++;
+            } catch (err) {
+                finishOperation(opId, 'error', err?.message || err);
                 console.error('Failed to delete item:', err);
                 showError(`${t('common.error')}: ${item.name}`);
+                if (isWindowsPlatform(item.path) && isFileSharingViolationError(err)) {
+                    openFileLockersModal({
+                        paths: [item.path],
+                        errorContext: formatErrorMessage(err),
+                        onRetry: async () => {
+                            await invoke('move_to_trash', { path: item.path });
+                            refresh();
+                        },
+                    });
+                }
+            }
+        } else if (localItems.length >= 2) {
+            const localPaths = localItems.map((it) => it.path);
+            const opId = startOperation({
+                kind: 'delete',
+                title: `${localItems.length} ${t('common.items')}`,
+                subtitle: currentDir || '',
+                itemsTotal: localItems.length,
+            });
+            try {
+                await invoke('move_items_to_trash', { paths: localPaths });
+                finishOperation(opId, 'done');
+                deleted += localItems.length;
+            } catch (err) {
+                finishOperation(opId, 'error', err?.message || err);
+                console.error('Failed to batch delete items:', err);
+                showError(`${t('common.error')}: ${formatErrorMessage(err)}`);
+                if (localPaths.some((p) => isWindowsPlatform(p)) && isFileSharingViolationError(err)) {
+                    openFileLockersModal({
+                        paths: localPaths,
+                        errorContext: formatErrorMessage(err),
+                        onRetry: async () => {
+                            await invoke('move_items_to_trash', { paths: localPaths });
+                            refresh();
+                        },
+                    });
+                }
             }
         }
 
@@ -728,8 +1078,22 @@ const DualPane = ({
                 handleDeleteSelected();
             } else if (e.key === 'F2') {
                 const isLeft = activePane === 'left';
+                const currentDir = isLeft ? leftPath : rightPath;
+                if (isArchivePath(currentDir)) return;
                 const rawItems = isLeft ? leftSelected : rightSelected;
                 const focused = isLeft ? leftFocused : rightFocused;
+                if (rawItems && rawItems.length >= 2) {
+                    e.preventDefault();
+                    document.dispatchEvent(new CustomEvent('open-bulk-rename-modal', {
+                        detail: {
+                            items: rawItems,
+                            directoryData: isLeft ? leftDirData : rightDirData,
+                            directoryPath: currentDir,
+                            onRefresh: captureRefresh(activePane, currentDir),
+                        }
+                    }));
+                    return;
+                }
                 const target = (rawItems && rawItems.length === 1) ? rawItems[0] : (focused || null);
                 if (target) {
                     e.preventDefault();
@@ -767,6 +1131,7 @@ const DualPane = ({
                     }
                 }
             } else if (e.key === 'Escape') {
+                if (e.defaultPrevented) return;
                 e.preventDefault();
                 if (activePane === 'left') {
                     setLeftSelected([]);
@@ -913,6 +1278,7 @@ const DualPane = ({
                     <button
                         className="dual-pane-btn"
                         onClick={handleMoveToOpposite}
+                        disabled={isArchivePath(leftPath) || isArchivePath(rightPath)}
                         title={`${t('dualPane.moveToOpposite')} (Shift+F6)`}
                     >
                         {t('dualPane.moveToOpposite')} (Shift+F6)
@@ -1042,7 +1408,7 @@ const DualPane = ({
                             onLoadDirectory={(p) => {
                                 loadPaneDirectory('left', p, activePaneRef.current === 'left');
                             }}
-                            onOpenFile={openFile}
+                            onOpenFile={(filePath) => handlePaneOpenFile('left', filePath)}
                             focusedItem={leftFocused}
                             onSetFocusedItem={setLeftFocused}
                             modifiedDateMode={modifiedDateMode}
@@ -1140,7 +1506,7 @@ const DualPane = ({
                             onLoadDirectory={(p) => {
                                 loadPaneDirectory('right', p, activePaneRef.current === 'right');
                             }}
-                            onOpenFile={openFile}
+                            onOpenFile={(filePath) => handlePaneOpenFile('right', filePath)}
                             focusedItem={rightFocused}
                             onSetFocusedItem={setRightFocused}
                             modifiedDateMode={modifiedDateMode}

@@ -1,6 +1,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useHistory } from '../../providers/HistoryProvider';
+import { isArchivePath } from '../../utils/archivePaths';
 import { showConfirm, showError } from '../../utils/NotificationSystem';
 import Modal from '../common/Modal';
 import Button from '../common/Button';
@@ -50,7 +51,7 @@ const CreateFileButton = () => {
      * Toggles the dropdown menu
      */
     const toggleDropdown = () => {
-        if (!currentPath) return;
+        if (!currentPath || isArchivePath(currentPath)) return;
         setIsDropdownOpen(prev => !prev);
     };
 
@@ -66,7 +67,7 @@ const CreateFileButton = () => {
      * @param {string} type - The type of item to create ('file' or 'folder')
      */
     const handleOptionClick = (type) => {
-        if (!currentPathRef.current) return;
+        if (!currentPathRef.current || isArchivePath(currentPathRef.current)) return;
         setCreationType(type);
         setItemName(getDefaultName(type));
         setIsCreateModalOpen(true);
@@ -179,7 +180,7 @@ const CreateFileButton = () => {
                 <button
                     className="create-button"
                     onClick={toggleDropdown}
-                    disabled={!currentPath}
+                    disabled={!currentPath || isArchivePath(currentPath)}
                     aria-label="Create new item"
                     aria-expanded={isDropdownOpen}
                     aria-haspopup="true"

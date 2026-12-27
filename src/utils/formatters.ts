@@ -89,7 +89,15 @@ export const getFileType = (filename?: string | null): string => {
         return 'File';
     }
 
-    const extension = filename.split('.').pop()?.toLowerCase() || '';
+    const lowerName = filename.toLowerCase();
+    if (lowerName.endsWith('.tar.gz') || lowerName.endsWith('.tgz')) {
+        return 'GZip TAR Archive';
+    }
+    if (lowerName.endsWith('.tar.zst') || lowerName.endsWith('.tzst')) {
+        return 'Zstandard TAR Archive';
+    }
+
+    const extension = lowerName.split('.').pop() || '';
 
     const fileTypes: Record<string, string> = {
         // Documents
@@ -141,6 +149,9 @@ export const getFileType = (filename?: string | null): string => {
         '7z': '7-Zip Archive',
         'tar': 'TAR Archive',
         'gz': 'GZip Archive',
+        'tgz': 'GZip TAR Archive',
+        'zst': 'Zstandard Archive',
+        'tzst': 'Zstandard TAR Archive',
         'bz2': 'BZip2 Archive',
 
         // Programming

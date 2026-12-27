@@ -5,6 +5,24 @@
 const isSftpUrl = (path: string): boolean => path.startsWith('sftp://');
 const isSftpCustom = (path: string): boolean => path.startsWith('sftp:') && !path.startsWith('sftp://');
 const isSftpAny = (path: string): boolean => path.startsWith('sftp:');
+const isArchiveVirtual = (path: string): boolean => {
+    if (!path.startsWith('archive:')) return false;
+    const sepIdx = path.indexOf('::', 'archive:'.length);
+    if (sepIdx <= 'archive:'.length) return false;
+    const after = path.slice(sepIdx + 2);
+    return after === '' || after.startsWith('/');
+};
+const splitArchiveVirtual = (path: string): { archivePath: string; innerPath: string } | null => {
+    if (!isArchiveVirtual(path)) return null;
+    const sepIdx = path.indexOf('::', 'archive:'.length);
+    const archivePath = path.slice('archive:'.length, sepIdx);
+    const innerPath = path
+        .slice(sepIdx + 2)
+        .replace(/\\/g, '/')
+        .replace(/^\/+|\/+$/g, '')
+        .replace(/\/+/g, '/');
+    return { archivePath, innerPath };
+};
 
 /**
  * Detect the path separator based on the given path or platform.
@@ -12,7 +30,7 @@ const isSftpAny = (path: string): boolean => path.startsWith('sftp:');
  * @returns The path separator ('/' or '\\').
  */
 export const detectPathSeparator = (path?: string | null): string => {
-    if (path && isSftpAny(path)) {
+    if (path && (isSftpAny(path) || isArchiveVirtual(path))) {
         return '/';
     }
     if (path && path.includes('\\')) {
@@ -28,6 +46,19 @@ export const detectPathSeparator = (path?: string | null): string => {
  */
 export const getDirectoryPath = (fullPath?: string | null): string => {
     if (!fullPath) return '';
+
+    const archiveParts = splitArchiveVirtual(fullPath);
+    if (archiveParts) {
+        if (archiveParts.innerPath) {
+            const segs = archiveParts.innerPath.split('/').filter(Boolean);
+            if (segs.length > 1) {
+                segs.pop();
+                return `archive:${archiveParts.archivePath}::/${segs.join('/')}`;
+            }
+            return `archive:${archiveParts.archivePath}::/`;
+        }
+        return getDirectoryPath(archiveParts.archivePath);
+    }
 
     // SFTP URL: sftp://user@host:port/path/to/file
     if (isSftpUrl(fullPath)) {
@@ -106,6 +137,15 @@ export const getDirectoryPath = (fullPath?: string | null): string => {
  */
 export const getFileName = (fullPath?: string | null): string => {
     if (!fullPath) return '';
+
+    const archiveParts = splitArchiveVirtual(fullPath);
+    if (archiveParts) {
+        if (archiveParts.innerPath) {
+            const segs = archiveParts.innerPath.split('/').filter(Boolean);
+            return segs[segs.length - 1] || '';
+        }
+        return getFileName(archiveParts.archivePath);
+    }
 
     if (isSftpCustom(fullPath)) {
         const firstColon = fullPath.indexOf(':');
@@ -231,6 +271,14 @@ export const joinPath = (...segments: (string | undefined | null)[]): string => 
 export const normalizePath = (path?: string | null): string => {
     if (!path) return '';
 
+    const archiveParts = splitArchiveVirtual(path);
+    if (archiveParts) {
+        const normArchive = normalizePath(archiveParts.archivePath);
+        return archiveParts.innerPath
+            ? `archive:${normArchive}::/${archiveParts.innerPath}`
+            : `archive:${normArchive}::/`;
+    }
+
     // Preserve sftp:// scheme
     if (isSftpUrl(path)) {
         const scheme = 'sftp://';
@@ -286,6 +334,7 @@ export const normalizePath = (path?: string | null): string => {
  */
 export const isRootPath = (path?: string | null): boolean => {
     if (!path) return false;
+    if (isArchiveVirtual(path)) return false;
 
     // Unix root
     if (path === '/') return true;
@@ -359,4 +408,40 @@ export const getSftpParentRemotePath = (
         return parts.length > 0 ? `/${parts.join('/')}` : '/';
     }
     return parts.length > 0 ? parts.join('/') : '.';
+};
+
+/**
+ * Disambiguates a candidate destination entry name against a set of already-occupied lowercase names,
+ * matching the Rust backend's `generate_unique_path_with_limit` `(n)` suffix rules so frontend Undo
+ * always records the exact path written on disk and never targets a pre-existing bystander file.
+ */
+export const disambiguateCopyEntryName = (
+    candidateName: string,
+    occupiedLowerNames: Set<string>,
+    isDirectory = false
+): string => {
+    const trimmed = (candidateName || '').trim();
+    if (!trimmed) return trimmed;
+    if (!occupiedLowerNames.has(trimmed.toLowerCase())) {
+        return trimmed;
+    }
+
+    let stem = trimmed;
+    let ext = '';
+    if (!isDirectory) {
+        const lastDot = trimmed.lastIndexOf('.');
+        if (lastDot > 0) {
+            stem = trimmed.slice(0, lastDot);
+            ext = trimmed.slice(lastDot);
+        }
+    }
+
+    for (let i = 1; i <= 9999; i++) {
+        const nextName = `${stem} (${i})${ext}`;
+        if (!occupiedLowerNames.has(nextName.toLowerCase())) {
+            return nextName;
+        }
+    }
+
+    return `${stem} (${Date.now()})${ext}`;
 };

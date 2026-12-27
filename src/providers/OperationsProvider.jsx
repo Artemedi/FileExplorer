@@ -1,15 +1,28 @@
 import React, { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react';
+import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { isOperationCancelledError } from '../utils/fileLockUtils';
 
 const MAX_COMPLETED_OPERATIONS = 25;
+export const SEQUENTIAL_QUEUE_STORAGE_KEY = 'explr_ops_sequential_queue';
+
+export function isActiveOperationStatus(status) {
+    return status === 'running' || status === 'paused' || status === 'queued';
+}
 
 const noopOperations = {
     operations: [],
     activeOperations: [],
     completedOperations: [],
+    isSequentialQueue: false,
+    setIsSequentialQueue: () => {},
     startOperation: () => '',
     updateOperation: () => {},
     finishOperation: () => {},
+    pauseOperation: async () => {},
+    resumeOperation: async () => {},
+    cancelOperation: async () => {},
+    runQueuedOrImmediate: (_opId, taskFn) => taskFn(),
     dismissOperation: () => {},
     clearCompleted: () => {},
 };
@@ -26,11 +39,11 @@ function nextOperationId() {
 }
 
 function trimCompletedHistory(list) {
-    const running = [];
+    const active = [];
     const finished = [];
     for (const op of list) {
-        if (op.status === 'running') {
-            running.push(op);
+        if (isActiveOperationStatus(op.status)) {
+            active.push(op);
         } else {
             finished.push(op);
         }
@@ -44,22 +57,95 @@ function trimCompletedHistory(list) {
             .slice(0, MAX_COMPLETED_OPERATIONS)
             .map((op) => op.id)
     );
-    return list.filter((op) => op.status === 'running' || keepIds.has(op.id));
+    return list.filter((op) => isActiveOperationStatus(op.status) || keepIds.has(op.id));
 }
 
 export default function OperationsProvider({ children }) {
     const [operations, setOperations] = useState([]);
+    const [isSequentialQueue, setIsSequentialQueueState] = useState(() => {
+        try {
+            return localStorage.getItem(SEQUENTIAL_QUEUE_STORAGE_KEY) === 'true';
+        } catch {
+            return false;
+        }
+    });
+
+    const isSequentialQueueRef = useRef(isSequentialQueue);
+    isSequentialQueueRef.current = isSequentialQueue;
+
     const speedSamplesRef = useRef(new Map());
+    const activeManagedSetRef = useRef(new Set());
+    const pendingQueueRef = useRef([]);
+    const cancelledIdsRef = useRef(new Set());
+    const pumpQueueRef = useRef(null);
+
+    const pumpQueue = useCallback(() => {
+        while (pendingQueueRef.current.length > 0) {
+            if (isSequentialQueueRef.current && activeManagedSetRef.current.size > 0) {
+                break;
+            }
+            const nextItem = pendingQueueRef.current.shift();
+            if (!nextItem || nextItem.cancelled) {
+                continue;
+            }
+            if (nextItem.opId && cancelledIdsRef.current.has(nextItem.opId)) {
+                nextItem.reject(new Error('Operation cancelled'));
+                continue;
+            }
+
+            const trackToken = nextItem.opId || Symbol('managed-op');
+            activeManagedSetRef.current.add(trackToken);
+
+            if (nextItem.opId) {
+                const now = Date.now();
+                speedSamplesRef.current.set(nextItem.opId, { bytes: 0, ts: now, speed: 0 });
+                setOperations((prev) =>
+                    prev.map((op) =>
+                        op.id === nextItem.opId && op.status === 'queued'
+                            ? { ...op, status: 'running', startedAt: now }
+                            : op
+                    )
+                );
+            }
+
+            Promise.resolve()
+                .then(() => nextItem.taskFn())
+                .then(nextItem.resolve, nextItem.reject)
+                .finally(() => {
+                    activeManagedSetRef.current.delete(trackToken);
+                    pumpQueueRef.current?.();
+                });
+        }
+    }, []);
+    pumpQueueRef.current = pumpQueue;
+
+    const setIsSequentialQueue = useCallback((nextValue) => {
+        setIsSequentialQueueState((prev) => {
+            const resolved = typeof nextValue === 'function' ? Boolean(nextValue(prev)) : Boolean(nextValue);
+            isSequentialQueueRef.current = resolved;
+            try {
+                localStorage.setItem(SEQUENTIAL_QUEUE_STORAGE_KEY, resolved ? 'true' : 'false');
+            } catch {
+                // Ignore storage quota / sandbox errors
+            }
+            if (!resolved) {
+                queueMicrotask(() => pumpQueueRef.current?.());
+            }
+            return resolved;
+        });
+    }, []);
 
     const startOperation = useCallback((meta = {}) => {
         const id = meta.id || nextOperationId();
+        cancelledIdsRef.current.delete(id);
         const now = Date.now();
+        const initialStatus = meta.status || 'running';
         const entry = {
             id,
             kind: meta.kind || 'copy',
             title: meta.title || 'Operation',
             subtitle: meta.subtitle || '',
-            status: 'running',
+            status: initialStatus,
             bytesDone: meta.bytesDone ?? 0,
             bytesTotal: meta.bytesTotal ?? null,
             itemsDone: meta.itemsDone ?? 0,
@@ -89,21 +175,36 @@ export default function OperationsProvider({ children }) {
         if (!id) return;
         speedSamplesRef.current.delete(id);
         const now = Date.now();
+        const wasCancelled =
+            status === 'cancelled' ||
+            cancelledIdsRef.current.has(id) ||
+            isOperationCancelledError(error);
+
         setOperations((prev) =>
             trimCompletedHistory(
                 prev.map((op) => {
                     if (op.id !== id) return op;
+                    if (op.status === 'cancelled' || wasCancelled) {
+                        return {
+                            ...op,
+                            status: 'cancelled',
+                            speedBps: 0,
+                            finishedAt: op.finishedAt || now,
+                            error: null,
+                        };
+                    }
+                    const nextStatus = status === 'error' ? 'error' : 'done';
                     const finalBytesDone =
-                        status === 'done' && typeof op.bytesTotal === 'number' && op.bytesTotal > op.bytesDone
+                        nextStatus === 'done' && typeof op.bytesTotal === 'number' && op.bytesTotal > op.bytesDone
                             ? op.bytesTotal
                             : op.bytesDone;
                     const finalItemsDone =
-                        status === 'done' && typeof op.itemsTotal === 'number' && op.itemsTotal > op.itemsDone
+                        nextStatus === 'done' && typeof op.itemsTotal === 'number' && op.itemsTotal > op.itemsDone
                             ? op.itemsTotal
                             : op.itemsDone;
                     return {
                         ...op,
-                        status: status === 'error' ? 'error' : 'done',
+                        status: nextStatus,
                         bytesDone: finalBytesDone,
                         itemsDone: finalItemsDone,
                         speedBps: 0,
@@ -115,14 +216,148 @@ export default function OperationsProvider({ children }) {
         );
     }, []);
 
+    const pauseOperation = useCallback(async (id) => {
+        if (!id) return;
+        setOperations((prev) =>
+            prev.map((op) =>
+                op.id === id && op.status === 'running'
+                    ? { ...op, status: 'paused', speedBps: 0 }
+                    : op
+            )
+        );
+        try {
+            await invoke('control_operation', {
+                operationId: id,
+                action: 'pause',
+            });
+        } catch (err) {
+            console.warn(`Failed to pause operation ${id}:`, err);
+        }
+    }, []);
+
+    const resumeOperation = useCallback(async (id) => {
+        if (!id) return;
+        const now = Date.now();
+        setOperations((prev) =>
+            prev.map((op) => {
+                if (op.id === id && op.status === 'paused') {
+                    speedSamplesRef.current.set(id, { bytes: op.bytesDone || 0, ts: now, speed: 0 });
+                    return { ...op, status: 'running' };
+                }
+                return op;
+            })
+        );
+        try {
+            await invoke('control_operation', {
+                operationId: id,
+                action: 'resume',
+            });
+        } catch (err) {
+            console.warn(`Failed to resume operation ${id}:`, err);
+        }
+    }, []);
+
+    const cancelOperation = useCallback(async (id) => {
+        if (!id) return;
+        cancelledIdsRef.current.add(id);
+        speedSamplesRef.current.delete(id);
+        const now = Date.now();
+
+        // Check if this task is still sitting in the sequential queue before starting
+        const queuedIdx = pendingQueueRef.current.findIndex((item) => item.opId === id && !item.cancelled);
+        const wasQueuedOnly = queuedIdx !== -1;
+        if (wasQueuedOnly) {
+            const [queuedItem] = pendingQueueRef.current.splice(queuedIdx, 1);
+            queuedItem.cancelled = true;
+            queuedItem.reject(new Error('Operation cancelled'));
+        }
+
+        setOperations((prev) =>
+            trimCompletedHistory(
+                prev.map((op) =>
+                    op.id === id && isActiveOperationStatus(op.status)
+                        ? { ...op, status: 'cancelled', speedBps: 0, finishedAt: now, error: null }
+                        : op
+                )
+            )
+        );
+
+        if (wasQueuedOnly) {
+            pumpQueueRef.current?.();
+            return;
+        }
+
+        try {
+            await invoke('control_operation', {
+                operationId: id,
+                action: 'cancel',
+            });
+        } catch (err) {
+            console.warn(`Failed to cancel operation ${id}:`, err);
+        }
+    }, []);
+
+    const runQueuedOrImmediate = useCallback((opId, taskFn) => {
+        if (typeof taskFn !== 'function') {
+            return Promise.resolve();
+        }
+        if (opId && cancelledIdsRef.current.has(opId)) {
+            return Promise.reject(new Error('Operation cancelled'));
+        }
+
+        const shouldQueue = isSequentialQueueRef.current && activeManagedSetRef.current.size > 0;
+        if (!shouldQueue) {
+            const trackToken = opId || Symbol('managed-op');
+            activeManagedSetRef.current.add(trackToken);
+            if (opId) {
+                const now = Date.now();
+                setOperations((prev) =>
+                    prev.map((op) =>
+                        op.id === opId && op.status === 'queued'
+                            ? { ...op, status: 'running', startedAt: now }
+                            : op
+                    )
+                );
+            }
+            return Promise.resolve()
+                .then(() => taskFn())
+                .finally(() => {
+                    activeManagedSetRef.current.delete(trackToken);
+                    pumpQueueRef.current?.();
+                });
+        }
+
+        if (opId) {
+            setOperations((prev) =>
+                prev.map((op) =>
+                    op.id === opId && op.status === 'running'
+                        ? { ...op, status: 'queued', speedBps: 0 }
+                        : op
+                )
+            );
+        }
+
+        return new Promise((resolve, reject) => {
+            pendingQueueRef.current.push({
+                opId,
+                taskFn,
+                resolve,
+                reject,
+                cancelled: false,
+            });
+            pumpQueueRef.current?.();
+        });
+    }, []);
+
     const dismissOperation = useCallback((id) => {
         if (!id) return;
         speedSamplesRef.current.delete(id);
+        cancelledIdsRef.current.delete(id);
         setOperations((prev) => prev.filter((op) => op.id !== id));
     }, []);
 
     const clearCompleted = useCallback(() => {
-        setOperations((prev) => prev.filter((op) => op.status === 'running'));
+        setOperations((prev) => prev.filter((op) => isActiveOperationStatus(op.status)));
     }, []);
 
     useEffect(() => {
@@ -154,7 +389,7 @@ export default function OperationsProvider({ children }) {
 
                 setOperations((prev) =>
                     prev.map((op) => {
-                        if (op.id !== opId || op.status !== 'running') return op;
+                        if (op.id !== opId || (op.status !== 'running' && op.status !== 'paused')) return op;
                         return {
                             ...op,
                             bytesDone,
@@ -168,7 +403,7 @@ export default function OperationsProvider({ children }) {
                                 ? Number(payload.items_total)
                                 : op.itemsTotal,
                             currentItem: payload.current_item ?? op.currentItem,
-                            speedBps: nextSpeed,
+                            speedBps: op.status === 'paused' ? 0 : nextSpeed,
                         };
                     })
                 );
@@ -192,12 +427,12 @@ export default function OperationsProvider({ children }) {
     }, []);
 
     const activeOperations = useMemo(
-        () => operations.filter((op) => op.status === 'running'),
+        () => operations.filter((op) => isActiveOperationStatus(op.status)),
         [operations]
     );
 
     const completedOperations = useMemo(
-        () => operations.filter((op) => op.status !== 'running'),
+        () => operations.filter((op) => !isActiveOperationStatus(op.status)),
         [operations]
     );
 
@@ -206,9 +441,15 @@ export default function OperationsProvider({ children }) {
             operations,
             activeOperations,
             completedOperations,
+            isSequentialQueue,
+            setIsSequentialQueue,
             startOperation,
             updateOperation,
             finishOperation,
+            pauseOperation,
+            resumeOperation,
+            cancelOperation,
+            runQueuedOrImmediate,
             dismissOperation,
             clearCompleted,
         }),
@@ -216,9 +457,15 @@ export default function OperationsProvider({ children }) {
             operations,
             activeOperations,
             completedOperations,
+            isSequentialQueue,
+            setIsSequentialQueue,
             startOperation,
             updateOperation,
             finishOperation,
+            pauseOperation,
+            resumeOperation,
+            cancelOperation,
+            runQueuedOrImmediate,
             dismissOperation,
             clearCompleted,
         ]

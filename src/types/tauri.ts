@@ -162,18 +162,49 @@ export interface SystemIntegrationCommands {
     set_context_menu_enabled: (args: { enable: boolean }) => Promise<void>;
 }
 
+export interface RenamePair {
+    old_path: string;
+    new_path: string;
+}
+
 export interface TauriCommands extends SystemIntegrationCommands {
     // Filesystem
     open_file: (args: { path: string }) => Promise<string>;
-    open_directory: (args: { path: string }) => Promise<string>;
+    open_directory: (args: { path: string; skipChildCounts?: boolean }) => Promise<string>;
+    get_directory_child_counts: (args: { paths: string[] }) => Promise<Record<string, [number, number]>>;
     open_in_default_app: (args: { path: string }) => Promise<void>;
     create_file: (args: { folderPathAbs: string; fileName: string }) => Promise<void>;
     create_directory: (args: { folderPathAbs: string; folderName: string }) => Promise<void>;
     rename: (args: { oldPath: string; newPath: string }) => Promise<void>;
+    bulk_rename_items: (args: { renames: RenamePair[] }) => Promise<RenamePair[]>;
     move_to_trash: (args: { path: string }) => Promise<void>;
+    move_items_to_trash: (args: { paths: string[] }) => Promise<void>;
     copy_file_or_dir: (args: { sourcePath: string; destinationPath: string }) => Promise<void>;
     zip: (args: { sourcePaths: string[]; destinationPath: string | null }) => Promise<void>;
     unzip: (args: { zipPaths: string[]; destinationPath: string | null }) => Promise<void>;
+
+    // Archive virtual FS
+    list_archive_directory: (args: { archivePath: string; innerPath?: string }) => Promise<string>;
+    read_archive_text_window: (args: {
+        archivePath: string;
+        entryPath: string;
+        offset?: number;
+        maxBytes?: number;
+    }) => Promise<{
+        text: string;
+        total_bytes: number;
+        offset: number;
+        bytes_read: number;
+        is_large_readonly: boolean;
+        encoding: string;
+    }>;
+    extract_archive_entries: (args: {
+        archivePath: string;
+        entryPaths?: string[];
+        destinationDir: string;
+        overwrite?: boolean;
+        operationId?: string;
+    }) => Promise<number>;
 
     // Metadata & Volumes
     get_meta_data_as_json: () => Promise<string>;

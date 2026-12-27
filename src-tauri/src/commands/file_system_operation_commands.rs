@@ -1,5 +1,6 @@
+use crate::commands::operations_control::{OperationRegistration, OperationToken};
 use crate::commands::sftp_file_system_operation_commands::{
-    copy_stream_with_progress, emit_operation_progress, OperationProgressPayload,
+    copy_stream_with_progress_controlled, emit_operation_progress, OperationProgressPayload,
 };
 use crate::error_handling::{Error, ErrorCode};
 use crate::models::{
@@ -23,6 +24,330 @@ const MAX_UNZIP_ENTRIES: usize = 50_000;
 
 /// Maximum total uncompressed bytes permitted when extracting a zip archive (512 MiB).
 const MAX_UNZIP_TOTAL_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Short retry backoff delays (ms) for transient Windows sharing/lock violations
+/// (e.g. Windows Defender or Search Indexer briefly holding a newly created file).
+#[cfg(any(target_os = "windows", test))]
+const SHARING_VIOLATION_RETRY_DELAYS_MS: [u64; 3] = [50, 100, 180];
+
+#[cfg(any(target_os = "windows", test))]
+const WIN32_ERROR_SHARING_VIOLATION: i32 = 32;
+#[cfg(any(target_os = "windows", test))]
+const WIN32_ERROR_LOCK_VIOLATION: i32 = 33;
+
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn is_sharing_violation_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.raw_os_error(),
+        Some(WIN32_ERROR_SHARING_VIOLATION) | Some(WIN32_ERROR_LOCK_VIOLATION)
+    )
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn retry_io_with_delays<T, F>(mut op: F, delays_ms: &[u64]) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if is_sharing_violation_io_error(&err) && attempt < delays_ms.len() => {
+                std::thread::sleep(Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub(crate) fn retry_io_on_sharing_violation<T, F>(mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    #[cfg(target_os = "windows")]
+    {
+        retry_io_with_delays(&mut op, &SHARING_VIOLATION_RETRY_DELAYS_MS)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        op()
+    }
+}
+
+pub(crate) fn fs_rename_with_retry<P: AsRef<Path>, Q: AsRef<Path>>(
+    from: P,
+    to: Q,
+) -> std::io::Result<()> {
+    let from_ref = from.as_ref();
+    let to_ref = to.as_ref();
+    retry_io_on_sharing_violation(|| fs::rename(from_ref, to_ref))
+}
+
+pub(crate) fn fs_remove_file_with_retry<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
+    let path_ref = path.as_ref();
+    retry_io_on_sharing_violation(|| fs::remove_file(path_ref))
+}
+
+#[allow(dead_code)]
+pub(crate) fn fs_remove_dir_all_with_retry<P: AsRef<Path>>(path: P) -> std::io::Result<()> {
+    let path_ref = path.as_ref();
+    retry_io_on_sharing_violation(|| fs::remove_dir_all(path_ref))
+}
+
+#[cfg(target_os = "windows")]
+fn is_trash_sharing_violation(err: &trash::Error) -> bool {
+    if let trash::Error::Os { code, .. } = err {
+        let ucode = *code as u32;
+        // Win32 32 / 33, HRESULT_FROM_WIN32(32/33) = 0x80070020/21, COPYENGINE_E_SHARING_VIOLATION = 0x80270027
+        if *code == WIN32_ERROR_SHARING_VIOLATION
+            || *code == WIN32_ERROR_LOCK_VIOLATION
+            || ucode == 0x8007_0020
+            || ucode == 0x8007_0021
+            || ucode == 0x8027_0027
+        {
+            return true;
+        }
+    }
+    let lower = err.to_string().to_ascii_lowercase();
+    lower.contains("os error 32")
+        || lower.contains("os error 33")
+        || lower.contains("0x80070020")
+        || lower.contains("0x80070021")
+        || lower.contains("0x80270027")
+        || lower.contains("being used by another process")
+}
+
+#[cfg(target_os = "windows")]
+fn trash_delete_with_retry(path: &str) -> Result<(), String> {
+    let mut attempt = 0usize;
+    loop {
+        match trash::delete(path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_sharing = is_trash_sharing_violation(&err);
+                if is_sharing && attempt < SHARING_VIOLATION_RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(
+                        SHARING_VIOLATION_RETRY_DELAYS_MS[attempt],
+                    ));
+                    attempt += 1;
+                    continue;
+                }
+                let raw = err.to_string();
+                if is_sharing
+                    && !raw.to_ascii_lowercase().contains("os error 32")
+                    && !raw
+                        .to_ascii_lowercase()
+                        .contains("being used by another process")
+                {
+                    return Err(format!(
+                        "{raw} (os error 32: The process cannot access the file because it is being used by another process)"
+                    ));
+                }
+                return Err(raw);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn trash_delete_all_with_retry(paths: &[String]) -> Result<(), String> {
+    let mut attempt = 0usize;
+    loop {
+        match trash::delete_all(paths) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_sharing = is_trash_sharing_violation(&err);
+                if is_sharing && attempt < SHARING_VIOLATION_RETRY_DELAYS_MS.len() {
+                    std::thread::sleep(Duration::from_millis(
+                        SHARING_VIOLATION_RETRY_DELAYS_MS[attempt],
+                    ));
+                    attempt += 1;
+                    continue;
+                }
+                let raw = err.to_string();
+                if is_sharing
+                    && !raw.to_ascii_lowercase().contains("os error 32")
+                    && !raw
+                        .to_ascii_lowercase()
+                        .contains("being used by another process")
+                {
+                    return Err(format!(
+                        "{raw} (os error 32: The process cannot access the file because it is being used by another process)"
+                    ));
+                }
+                return Err(raw);
+            }
+        }
+    }
+}
+
+static ATOMIC_TEMP_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub(crate) fn build_sibling_temp_path(dst_path: &Path, tag: &str) -> PathBuf {
+    let parent = dst_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let raw_name = dst_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".to_string());
+    // Truncate long base filename safely on a UTF-8 char boundary so component stays < 255 bytes
+    let mut prefix = raw_name.as_str();
+    if prefix.len() > 160 {
+        let mut cut = 160;
+        while cut > 0 && !prefix.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        prefix = &prefix[..cut];
+    }
+    let pid = std::process::id();
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".{prefix}.{tag}-{pid}-{seq}"))
+}
+
+pub(crate) struct TempSiblingGuard {
+    pub path: PathBuf,
+    pub armed: bool,
+}
+
+impl TempSiblingGuard {
+    pub fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    pub fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempSiblingGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = fs_remove_file_with_retry(&self.path);
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn encode_win32_move_path(path: &Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .map(|ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch })
+        .collect();
+    if wide.len() >= 245 && path.is_absolute() && !wide.starts_with(&[b'\\' as u16, b'\\' as u16]) {
+        let mut prefixed = Vec::with_capacity(wide.len() + 5);
+        prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+        prefixed.extend_from_slice(&wide);
+        prefixed.push(0);
+        return prefixed;
+    }
+    let mut out = Vec::with_capacity(wide.len() + 1);
+    out.extend_from_slice(&wide);
+    out.push(0);
+    out
+}
+
+/// Atomically moves `tmp_path` into `dst_path`.
+/// Uses `MoveFileExW(..., MOVEFILE_REPLACE_EXISTING)` on Windows when `overwrite` is true,
+/// and `fs::rename` on Unix, retrying briefly on transient Windows sharing violations.
+pub(crate) fn atomic_swap_temp_file(
+    tmp_path: &Path,
+    dst_path: &Path,
+    overwrite: bool,
+) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING};
+        let src_w = encode_win32_move_path(tmp_path);
+        let dst_w = encode_win32_move_path(dst_path);
+        let flags = if overwrite {
+            MOVEFILE_REPLACE_EXISTING
+        } else {
+            0
+        };
+        retry_io_on_sharing_violation(|| {
+            // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 path buffers valid for the call.
+            let ok = unsafe { MoveFileExW(src_w.as_ptr(), dst_w.as_ptr(), flags) };
+            if ok != 0 {
+                Ok(())
+            } else {
+                Err(std::io::Error::last_os_error())
+            }
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        if !overwrite && fs::symlink_metadata(dst_path).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("Destination already exists: {}", dst_path.display()),
+            ));
+        }
+        fs::rename(tmp_path, dst_path)
+    }
+}
+
+/// Streams `reader` into a sibling temporary file in `dst_path`'s directory, preserves `src_mtime`
+/// if provided, flushes and closes the handle, and atomically swaps into `dst_path` ONLY after
+/// 100% completion. Deletes the sibling temporary file immediately on error or cancellation.
+pub(crate) fn stream_reader_to_atomic_file<R: Read + ?Sized, F>(
+    reader: &mut R,
+    dst_path: &Path,
+    overwrite: bool,
+    src_mtime: Option<std::time::SystemTime>,
+    temp_tag: &str,
+    token: Option<&OperationToken>,
+    on_chunk: F,
+) -> Result<u64, String>
+where
+    F: FnMut(u64),
+{
+    if let Some(tok) = token {
+        tok.checkpoint()?;
+    }
+
+    let tmp_path = build_sibling_temp_path(dst_path, temp_tag);
+    let mut tmp_file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&tmp_path)
+        .map_err(|e| {
+            format!(
+                "Failed to create temporary file '{}': {e}",
+                tmp_path.display()
+            )
+        })?;
+    let mut cleanup_guard = TempSiblingGuard::new(tmp_path);
+
+    let mut sized_reader = &mut *reader;
+    let written =
+        copy_stream_with_progress_controlled(&mut sized_reader, &mut tmp_file, token, on_chunk)?;
+
+    tmp_file
+        .flush()
+        .map_err(|e| format!("Failed to flush temporary file: {e}"))?;
+    if let Some(mtime) = src_mtime {
+        let _ = tmp_file.set_modified(mtime);
+    }
+    drop(tmp_file);
+
+    if let Some(tok) = token {
+        tok.checkpoint()?;
+    }
+
+    atomic_swap_temp_file(&cleanup_guard.path, dst_path, overwrite).map_err(|e| {
+        format!(
+            "Failed to finalize destination file '{}': {e}",
+            dst_path.display()
+        )
+    })?;
+    cleanup_guard.disarm();
+    Ok(written)
+}
 
 /// Runs a blocking filesystem closure on Tokio's blocking thread pool.
 async fn run_blocking<T, F>(job: F) -> Result<T, String>
@@ -66,13 +391,451 @@ fn validate_single_entry_name(name: &str) -> Result<(), Error> {
     }
 }
 
-/// Counts immediate files and subdirectories of `dir_path` in a single `read_dir` pass.
-fn count_subentries_single_pass(dir_path: &Path) -> (usize, usize) {
+static CHILD_COUNTS_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[cfg(target_os = "windows")]
+mod win32_fast_dir {
+    use super::*;
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_NO_MORE_FILES, FILETIME, HANDLE,
+        INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, FindNextFileW,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
+        FIND_FIRST_EX_LARGE_FETCH, WIN32_FIND_DATAW,
+    };
+
+    /// 100-nanosecond intervals between 1601-01-01 and 1970-01-01 UTC.
+    const WINDOWS_EPOCH_OFFSET_TICKS: u64 = 116_444_736_000_000_000;
+
+    pub(super) struct FindHandle(HANDLE);
+
+    impl Drop for FindHandle {
+        fn drop(&mut self) {
+            if self.0 != INVALID_HANDLE_VALUE && self.0 != 0 {
+                // SAFETY: `self.0` is a live search handle returned by `FindFirstFileExW`.
+                unsafe {
+                    FindClose(self.0);
+                }
+            }
+        }
+    }
+
+    pub(super) fn build_search_pattern(dir: &Path) -> Vec<u16> {
+        let mut wide: Vec<u16> = dir
+            .as_os_str()
+            .encode_wide()
+            .map(|ch| if ch == b'/' as u16 { b'\\' as u16 } else { ch })
+            .collect();
+
+        while wide.len() > 1 && wide.last() == Some(&(b'\\' as u16)) {
+            if wide.ends_with(&[b':' as u16, b'\\' as u16]) {
+                break;
+            }
+            wide.pop();
+        }
+
+        if wide.last() != Some(&(b'\\' as u16)) {
+            wide.push(b'\\' as u16);
+        }
+        wide.push(b'*' as u16);
+
+        // Support paths near/beyond MAX_PATH by adding extended-length `\\?\` prefix when needed
+        if wide.len() >= 240
+            && dir.is_absolute()
+            && !wide.starts_with(&[b'\\' as u16, b'\\' as u16])
+        {
+            let mut prefixed = Vec::with_capacity(wide.len() + 5);
+            prefixed.extend_from_slice(&[b'\\' as u16, b'\\' as u16, b'?' as u16, b'\\' as u16]);
+            prefixed.extend_from_slice(&wide);
+            prefixed.push(0);
+            return prefixed;
+        }
+
+        wide.push(0);
+        wide
+    }
+
+    fn try_open_find_handle(
+        dir: &Path,
+    ) -> Result<Option<(FindHandle, WIN32_FIND_DATAW)>, std::io::Error> {
+        let pattern = build_search_pattern(dir);
+        // SAFETY: `WIN32_FIND_DATAW` is a POD C struct safe to zero-initialize.
+        let mut find_data: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+        // SAFETY: `pattern` is NUL-terminated UTF-16 and `find_data` points to writable memory.
+        let handle = unsafe {
+            FindFirstFileExW(
+                pattern.as_ptr(),
+                FindExInfoBasic,
+                (&mut find_data as *mut WIN32_FIND_DATAW).cast(),
+                FindExSearchNameMatch,
+                std::ptr::null(),
+                FIND_FIRST_EX_LARGE_FETCH,
+            )
+        };
+
+        if handle == INVALID_HANDLE_VALUE {
+            let err = std::io::Error::last_os_error();
+            match err.raw_os_error().map(|c| c as u32) {
+                Some(ERROR_FILE_NOT_FOUND) | Some(ERROR_NO_MORE_FILES) => Ok(None),
+                _ => Err(err),
+            }
+        } else {
+            Ok(Some((FindHandle(handle), find_data)))
+        }
+    }
+
+    fn resolve_readable_junction_target(dir: &Path) -> Option<PathBuf> {
+        let raw_target = fs::read_link(dir).ok()?;
+        let cleaned =
+            if let Some(stripped) = raw_target.to_str().and_then(|s| s.strip_prefix(r"\??\")) {
+                PathBuf::from(stripped)
+            } else {
+                raw_target
+            };
+        let resolved = if cleaned.is_relative() {
+            dir.parent().unwrap_or(dir).join(cleaned)
+        } else {
+            cleaned
+        };
+        if resolved == dir || !resolved.is_dir() {
+            return None;
+        }
+        Some(resolved)
+    }
+
+    pub(super) fn open_find_handle_with_junction_fallback(
+        dir: &Path,
+    ) -> Result<(PathBuf, Option<(FindHandle, WIN32_FIND_DATAW)>), std::io::Error> {
+        match try_open_find_handle(dir) {
+            Ok(found) => Ok((dir.to_path_buf(), found)),
+            Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
+                if let Some(target_dir) = resolve_readable_junction_target(dir) {
+                    if let Ok(found) = try_open_find_handle(&target_dir) {
+                        return Ok((target_dir, found));
+                    }
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    pub(super) fn step_find_next(handle: &FindHandle, find_data: &mut WIN32_FIND_DATAW) -> bool {
+        // SAFETY: `handle.0` is a valid search handle and `find_data` is a valid mutable struct.
+        unsafe { FindNextFileW(handle.0, find_data) != 0 }
+    }
+
+    pub(super) fn extract_entry_name(find_data: &WIN32_FIND_DATAW) -> Option<OsString> {
+        let nul_pos = find_data
+            .cFileName
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(find_data.cFileName.len());
+        let slice = &find_data.cFileName[..nul_pos];
+        if slice.is_empty() || slice == [b'.' as u16] || slice == [b'.' as u16, b'.' as u16] {
+            return None;
+        }
+        Some(OsString::from_wide(slice))
+    }
+
+    pub(super) fn format_filetime_utc(ft: FILETIME) -> String {
+        let ticks = ((ft.dwHighDateTime as u64) << 32) | (ft.dwLowDateTime as u64);
+        if ticks == 0 {
+            return "1970-01-01 00:00:00".to_string();
+        }
+        let sys_time: Option<SystemTime> = if ticks >= WINDOWS_EPOCH_OFFSET_TICKS {
+            let unix_ticks = ticks - WINDOWS_EPOCH_OFFSET_TICKS;
+            let secs = unix_ticks / 10_000_000;
+            let nanos = ((unix_ticks % 10_000_000) * 100) as u32;
+            UNIX_EPOCH.checked_add(Duration::new(secs, nanos))
+        } else {
+            let before_ticks = WINDOWS_EPOCH_OFFSET_TICKS - ticks;
+            let secs = before_ticks / 10_000_000;
+            let nanos = ((before_ticks % 10_000_000) * 100) as u32;
+            UNIX_EPOCH.checked_sub(Duration::new(secs, nanos))
+        };
+        sys_time.map_or_else(|| "1970-01-01 00:00:00".to_string(), format_system_time)
+    }
+
+    pub(super) fn fast_windows_permissions(is_dir: bool, is_readonly: bool) -> (String, u32) {
+        match (is_dir, is_readonly) {
+            (true, true) => ("r-xr-xr-x".to_string(), 0o555),
+            (true, false) => ("rwxr-xr-x".to_string(), 0o755),
+            (false, true) => ("r--r--r--".to_string(), 0o444),
+            (false, false) => ("rw-rw-rw-".to_string(), 0o666),
+        }
+    }
+
+    pub(super) fn count_subentries_win32(
+        dir_path: &Path,
+        cancel_gen: Option<u64>,
+    ) -> Option<(usize, usize)> {
+        if let Some(expected_gen) = cancel_gen {
+            if CHILD_COUNTS_GEN.load(std::sync::atomic::Ordering::Relaxed) != expected_gen {
+                return None;
+            }
+        }
+
+        let (enum_dir, opened) = match open_find_handle_with_junction_fallback(dir_path) {
+            Ok(res) => res,
+            Err(_) => return Some((0, 0)),
+        };
+        let (handle, mut find_data) = match opened {
+            Some(pair) => pair,
+            None => return Some((0, 0)),
+        };
+
+        let mut file_count = 0usize;
+        let mut dir_count = 0usize;
+        let mut seen = 0usize;
+
+        loop {
+            seen += 1;
+            if let Some(expected_gen) = cancel_gen {
+                if seen.is_multiple_of(256)
+                    && CHILD_COUNTS_GEN.load(std::sync::atomic::Ordering::Relaxed) != expected_gen
+                {
+                    return None;
+                }
+            }
+
+            if let Some(os_name) = extract_entry_name(&find_data) {
+                let attrs = find_data.dwFileAttributes;
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    let inspect_path = enum_dir.join(&os_name);
+                    match fs::metadata(&inspect_path) {
+                        Ok(md) if md.is_dir() => dir_count += 1,
+                        _ => file_count += 1,
+                    }
+                } else if (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0 {
+                    dir_count += 1;
+                } else {
+                    file_count += 1;
+                }
+            }
+
+            if !step_find_next(&handle, &mut find_data) {
+                break;
+            }
+        }
+
+        Some((file_count, dir_count))
+    }
+
+    pub(super) fn read_directory_entries_win32(
+        path_obj: &Path,
+        skip_child_counts: bool,
+    ) -> Result<Entries, String> {
+        let (enum_dir, opened) =
+            open_find_handle_with_junction_fallback(path_obj).map_err(|err| {
+                log_error!("Failed to read directory: {}", err);
+                Error::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to read directory: {err}"),
+                )
+                .to_json()
+            })?;
+
+        let mut directories = Vec::new();
+        let mut files = Vec::new();
+
+        let (handle, mut find_data) = match opened {
+            Some(pair) => pair,
+            None => return Ok(Entries { directories, files }),
+        };
+
+        let used_junction_fallback = enum_dir != path_obj;
+
+        loop {
+            if let Some(os_name) = extract_entry_name(&find_data) {
+                let path_of_entry = path_obj.join(&os_name);
+                let inspect_path = if used_junction_fallback {
+                    enum_dir.join(&os_name)
+                } else {
+                    path_of_entry.clone()
+                };
+                let name = os_name.to_string_lossy().into_owned();
+                let entry_path_str = path_of_entry.to_string_lossy().into_owned();
+                let attrs = find_data.dwFileAttributes;
+
+                if (attrs & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+                    let sym_meta = match fs::symlink_metadata(&inspect_path) {
+                        Ok(md) => md,
+                        Err(err) => {
+                            log_error!(
+                                "Skipping reparse entry with unreadable metadata ({}): {}",
+                                path_of_entry.display(),
+                                err
+                            );
+                            if !step_find_next(&handle, &mut find_data) {
+                                break;
+                            }
+                            continue;
+                        }
+                    };
+
+                    let is_symlink = sym_meta.file_type().is_symlink();
+                    let (is_dir, is_file, metadata) = if is_symlink {
+                        match fs::metadata(&inspect_path) {
+                            Ok(target_md) => (target_md.is_dir(), !target_md.is_dir(), target_md),
+                            // Broken symlink/junction: surface in UI as file entry with `is_symlink: true`
+                            Err(_) => (false, true, sym_meta),
+                        }
+                    } else {
+                        match fs::metadata(&inspect_path) {
+                            Ok(md) => (md.is_dir(), md.is_file(), md),
+                            Err(_) => (
+                                (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0,
+                                (attrs & FILE_ATTRIBUTE_DIRECTORY) == 0,
+                                sym_meta,
+                            ),
+                        }
+                    };
+
+                    if is_dir {
+                        let (sub_file_count, sub_dir_count) = if skip_child_counts {
+                            (0, 0)
+                        } else {
+                            count_subentries_single_pass(&inspect_path)
+                        };
+                        directories.push(models::Directory {
+                            name,
+                            path: entry_path_str,
+                            is_symlink,
+                            access_rights_as_string: get_access_permission_string(
+                                metadata.permissions(),
+                                true,
+                            ),
+                            access_rights_as_number: get_access_permission_number(
+                                metadata.permissions(),
+                                true,
+                            ),
+                            size_in_bytes: 0,
+                            sub_file_count,
+                            sub_dir_count,
+                            created: metadata.created().map_or_else(
+                                |_| "1970-01-01 00:00:00".to_string(),
+                                format_system_time,
+                            ),
+                            last_modified: metadata.modified().map_or_else(
+                                |_| "1970-01-01 00:00:00".to_string(),
+                                format_system_time,
+                            ),
+                            accessed: metadata.accessed().map_or_else(
+                                |_| "1970-01-01 00:00:00".to_string(),
+                                format_system_time,
+                            ),
+                        });
+                    } else if is_file {
+                        files.push(models::File {
+                            name,
+                            path: entry_path_str,
+                            is_symlink,
+                            access_rights_as_string: get_access_permission_string(
+                                metadata.permissions(),
+                                false,
+                            ),
+                            access_rights_as_number: get_access_permission_number(
+                                metadata.permissions(),
+                                false,
+                            ),
+                            size_in_bytes: metadata.len(),
+                            created: metadata.created().map_or_else(
+                                |_| "1970-01-01 00:00:00".to_string(),
+                                format_system_time,
+                            ),
+                            last_modified: metadata.modified().map_or_else(
+                                |_| "1970-01-01 00:00:00".to_string(),
+                                format_system_time,
+                            ),
+                            accessed: metadata.accessed().map_or_else(
+                                |_| "1970-01-01 00:00:00".to_string(),
+                                format_system_time,
+                            ),
+                        });
+                    }
+                } else {
+                    let is_dir = (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0;
+                    let is_readonly = (attrs & FILE_ATTRIBUTE_READONLY) != 0;
+                    let (access_rights_as_string, access_rights_as_number) =
+                        fast_windows_permissions(is_dir, is_readonly);
+                    let created = format_filetime_utc(find_data.ftCreationTime);
+                    let last_modified = format_filetime_utc(find_data.ftLastWriteTime);
+                    let accessed = format_filetime_utc(find_data.ftLastAccessTime);
+
+                    if is_dir {
+                        let (sub_file_count, sub_dir_count) = if skip_child_counts {
+                            (0, 0)
+                        } else {
+                            count_subentries_single_pass(&inspect_path)
+                        };
+                        directories.push(models::Directory {
+                            name,
+                            path: entry_path_str,
+                            is_symlink: false,
+                            access_rights_as_string,
+                            access_rights_as_number,
+                            size_in_bytes: 0,
+                            sub_file_count,
+                            sub_dir_count,
+                            created,
+                            last_modified,
+                            accessed,
+                        });
+                    } else {
+                        let size_in_bytes = ((find_data.nFileSizeHigh as u64) << 32)
+                            | (find_data.nFileSizeLow as u64);
+                        files.push(models::File {
+                            name,
+                            path: entry_path_str,
+                            is_symlink: false,
+                            access_rights_as_string,
+                            access_rights_as_number,
+                            size_in_bytes,
+                            created,
+                            last_modified,
+                            accessed,
+                        });
+                    }
+                }
+            }
+
+            if !step_find_next(&handle, &mut find_data) {
+                break;
+            }
+        }
+
+        Ok(Entries { directories, files })
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn count_subentries_portable(dir_path: &Path, cancel_gen: Option<u64>) -> Option<(usize, usize)> {
+    if let Some(expected_gen) = cancel_gen {
+        if CHILD_COUNTS_GEN.load(std::sync::atomic::Ordering::Relaxed) != expected_gen {
+            return None;
+        }
+    }
+
     let mut file_count = 0;
     let mut dir_count = 0;
+    let mut seen = 0usize;
 
     if let Ok(entries) = fs::read_dir(dir_path) {
         for entry in entries.filter_map(Result::ok) {
+            seen += 1;
+            if let Some(expected_gen) = cancel_gen {
+                if seen.is_multiple_of(256)
+                    && CHILD_COUNTS_GEN.load(std::sync::atomic::Ordering::Relaxed) != expected_gen
+                {
+                    return None;
+                }
+            }
             if let Ok(ft) = entry.file_type() {
                 if ft.is_dir() {
                     dir_count += 1;
@@ -88,7 +851,26 @@ fn count_subentries_single_pass(dir_path: &Path) -> (usize, usize) {
         }
     }
 
-    (file_count, dir_count)
+    Some((file_count, dir_count))
+}
+
+fn count_subentries_cancellable(
+    dir_path: &Path,
+    cancel_gen: Option<u64>,
+) -> Option<(usize, usize)> {
+    #[cfg(target_os = "windows")]
+    {
+        win32_fast_dir::count_subentries_win32(dir_path, cancel_gen)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        count_subentries_portable(dir_path, cancel_gen)
+    }
+}
+
+/// Counts immediate files and subdirectories of `dir_path` in a single directory enumeration pass.
+fn count_subentries_single_pass(dir_path: &Path) -> (usize, usize) {
+    count_subentries_cancellable(dir_path, None).unwrap_or((0, 0))
 }
 
 /// Opens a file at the given path and returns its contents as a string.
@@ -226,7 +1008,7 @@ pub async fn open_in_default_app(path: &str) -> Result<(), String> {
 }
 
 const TEXT_EDITOR_EDITABLE_LIMIT: u64 = 2 * 1024 * 1024;
-const TEXT_EDITOR_DEFAULT_WINDOW: usize = 256 * 1024;
+pub(crate) const TEXT_EDITOR_DEFAULT_WINDOW: usize = 256 * 1024;
 
 #[derive(Debug, serde::Serialize)]
 pub struct TextFileWindow {
@@ -236,6 +1018,28 @@ pub struct TextFileWindow {
     pub bytes_read: usize,
     pub is_large_readonly: bool,
     pub encoding: String,
+}
+
+pub(crate) fn decode_text_window_bytes(
+    buf: Vec<u8>,
+    total_bytes: u64,
+    clamped_offset: u64,
+    is_large_readonly: bool,
+) -> TextFileWindow {
+    let bytes_read = buf.len();
+    let mut detector = chardetng::EncodingDetector::new();
+    detector.feed(&buf, clamped_offset + (bytes_read as u64) >= total_bytes);
+    let enc = detector.guess(None, true);
+    let (decoded, _, _) = enc.decode(&buf);
+
+    TextFileWindow {
+        text: decoded.into_owned(),
+        total_bytes,
+        offset: clamped_offset,
+        bytes_read,
+        is_large_readonly,
+        encoding: enc.name().to_string(),
+    }
 }
 
 #[tauri::command]
@@ -336,20 +1140,12 @@ fn read_text_file_window_sync(
             .to_json()
         })?;
 
-    let bytes_read = buf.len();
-    let mut detector = chardetng::EncodingDetector::new();
-    detector.feed(&buf, clamped_offset + (bytes_read as u64) >= total_bytes);
-    let enc = detector.guess(None, true);
-    let (decoded, _, _) = enc.decode(&buf);
-
-    Ok(TextFileWindow {
-        text: decoded.into_owned(),
+    Ok(decode_text_window_bytes(
+        buf,
         total_bytes,
-        offset: clamped_offset,
-        bytes_read,
+        clamped_offset,
         is_large_readonly,
-        encoding: enc.name().to_string(),
-    })
+    ))
 }
 
 #[tauri::command]
@@ -370,28 +1166,16 @@ fn save_text_file_sync(path: &str, content: &str) -> Result<(), String> {
         )
         .to_json());
     }
-    let mut file = fs::File::create(path_obj).map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!("Failed to save file: {err}"),
-        )
-        .to_json()
-    })?;
-    file.write_all(content.as_bytes()).map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!("Failed to write file: {err}"),
-        )
-        .to_json()
-    })?;
-    file.flush().map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!("Failed to flush file: {err}"),
-        )
-        .to_json()
-    })?;
-    Ok(())
+    let mut cursor = std::io::Cursor::new(content.as_bytes());
+    stream_reader_to_atomic_file(&mut cursor, path_obj, true, None, "explr-tmp", None, |_| {})
+        .map(|_| ())
+        .map_err(|err| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("Failed to save file: {err}"),
+            )
+            .to_json()
+        })
 }
 
 #[tauri::command]
@@ -507,31 +1291,51 @@ pub async fn get_directory_stats(path: String) -> Result<DirectoryStats, String>
 /// }
 /// ```
 #[tauri::command]
-pub async fn open_directory(path: String) -> Result<String, String> {
-    run_blocking(move || open_directory_sync(&path)).await
+pub async fn open_directory(
+    path: String,
+    skip_child_counts: Option<bool>,
+) -> Result<String, String> {
+    let skip = skip_child_counts.unwrap_or(false);
+    run_blocking(move || open_directory_with_options_sync(&path, skip)).await
 }
 
+fn get_directory_child_counts_sync(
+    paths: Vec<String>,
+    my_gen: u64,
+) -> Result<std::collections::HashMap<String, (usize, usize)>, String> {
+    let mut counts = std::collections::HashMap::with_capacity(paths.len());
+    for dir_path in paths {
+        if CHILD_COUNTS_GEN.load(std::sync::atomic::Ordering::Relaxed) != my_gen {
+            break;
+        }
+        match count_subentries_cancellable(Path::new(&dir_path), Some(my_gen)) {
+            Some(pair) => {
+                counts.insert(dir_path, pair);
+            }
+            None => break,
+        }
+    }
+    Ok(counts)
+}
+
+#[tauri::command]
+pub async fn get_directory_child_counts(
+    paths: Vec<String>,
+) -> Result<std::collections::HashMap<String, (usize, usize)>, String> {
+    let my_gen = CHILD_COUNTS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    run_blocking(move || get_directory_child_counts_sync(paths, my_gen)).await
+}
+
+#[allow(dead_code)]
 fn open_directory_sync(path: &str) -> Result<String, String> {
-    let path_obj = Path::new(path);
+    open_directory_with_options_sync(path, false)
+}
 
-    if !path_obj.exists() {
-        log_error!("Directory does not exist: {}", path);
-        return Err(Error::new(
-            ErrorCode::ResourceNotFound,
-            format!("Directory does not exist: {path}"),
-        )
-        .to_json());
-    }
-
-    if !path_obj.is_dir() {
-        log_error!("Path is not a directory: {}", path);
-        return Err(Error::new(
-            ErrorCode::InvalidInput,
-            format!("Path is not a directory: {path}"),
-        )
-        .to_json());
-    }
-
+#[cfg(not(target_os = "windows"))]
+fn read_directory_entries_portable(
+    path_obj: &Path,
+    skip_child_counts: bool,
+) -> Result<Entries, String> {
     let mut directories = Vec::new();
     let mut files = Vec::new();
 
@@ -596,7 +1400,11 @@ fn open_directory_sync(path: &str) -> Result<String, String> {
         let entry_path_str = path_of_entry.to_string_lossy().into_owned();
 
         if is_dir {
-            let (sub_file_count, sub_dir_count) = count_subentries_single_pass(&path_of_entry);
+            let (sub_file_count, sub_dir_count) = if skip_child_counts {
+                (0, 0)
+            } else {
+                count_subentries_single_pass(&path_of_entry)
+            };
             directories.push(models::Directory {
                 name,
                 path: entry_path_str,
@@ -643,7 +1451,34 @@ fn open_directory_sync(path: &str) -> Result<String, String> {
         }
     }
 
-    let entries = Entries { directories, files };
+    Ok(Entries { directories, files })
+}
+
+fn open_directory_with_options_sync(path: &str, skip_child_counts: bool) -> Result<String, String> {
+    let path_obj = Path::new(path);
+
+    if !path_obj.exists() {
+        log_error!("Directory does not exist: {}", path);
+        return Err(Error::new(
+            ErrorCode::ResourceNotFound,
+            format!("Directory does not exist: {path}"),
+        )
+        .to_json());
+    }
+
+    if !path_obj.is_dir() {
+        log_error!("Path is not a directory: {}", path);
+        return Err(Error::new(
+            ErrorCode::InvalidInput,
+            format!("Path is not a directory: {path}"),
+        )
+        .to_json());
+    }
+
+    #[cfg(target_os = "windows")]
+    let entries = win32_fast_dir::read_directory_entries_win32(path_obj, skip_child_counts)?;
+    #[cfg(not(target_os = "windows"))]
+    let entries = read_directory_entries_portable(path_obj, skip_child_counts)?;
 
     serde_json::to_string(&entries).map_err(|err| {
         log_error!("Failed to serialize entries: {}", err);
@@ -894,40 +1729,314 @@ fn is_same_entry_case_only_rename(old_path: &Path, new_path: &Path) -> bool {
 /// ```
 #[tauri::command]
 pub async fn rename(old_path: &str, new_path: &str) -> Result<(), String> {
-    let old_path_obj = Path::new(old_path);
-    let new_path_obj = Path::new(new_path);
+    let old_owned = old_path.to_string();
+    let new_owned = new_path.to_string();
+    run_blocking(move || {
+        let old_path_obj = Path::new(&old_owned);
+        let new_path_obj = Path::new(&new_owned);
 
-    // Use symlink_metadata so broken symlinks can also be renamed and are detected as existing
-    if fs::symlink_metadata(old_path_obj).is_err() {
-        log_error!("File does not exist: {}", old_path);
-        return Err(Error::new(
-            ErrorCode::ResourceNotFound,
-            format!("File does not exist: {old_path}"),
-        )
-        .to_json());
-    }
+        // Use symlink_metadata so broken symlinks can also be renamed and are detected as existing
+        if fs::symlink_metadata(old_path_obj).is_err() {
+            log_error!("File does not exist: {}", old_owned);
+            return Err(Error::new(
+                ErrorCode::ResourceNotFound,
+                format!("File does not exist: {old_owned}"),
+            )
+            .to_json());
+        }
 
-    // Check if the new path already exists (including broken symlinks).
-    // Only allow when `old_path` and `new_path` resolve to the exact same file on a
-    // case-insensitive filesystem (never overwrite a distinct file on case-sensitive Linux).
-    if fs::symlink_metadata(new_path_obj).is_ok()
-        && !is_same_entry_case_only_rename(old_path_obj, new_path_obj)
-    {
-        log_error!("New path already exists: {}", new_path);
-        return Err(Error::new(
-            ErrorCode::ResourceAlreadyExists,
-            format!("New path already exists: {new_path}"),
-        )
-        .to_json());
-    }
+        // Check if the new path already exists (including broken symlinks).
+        // Only allow when `old_path` and `new_path` resolve to the exact same file on a
+        // case-insensitive filesystem (never overwrite a distinct file on case-sensitive Linux).
+        if fs::symlink_metadata(new_path_obj).is_ok()
+            && !is_same_entry_case_only_rename(old_path_obj, new_path_obj)
+        {
+            log_error!("New path already exists: {}", new_owned);
+            return Err(Error::new(
+                ErrorCode::ResourceAlreadyExists,
+                format!("New path already exists: {new_owned}"),
+            )
+            .to_json());
+        }
 
-    match fs::rename(old_path, new_path) {
-        Ok(_) => Ok(()),
-        Err(err) => {
-            log_error!("Failed to rename: {}", err);
-            Err(Error::new(ErrorCode::InternalError, format!("Failed to rename: {err}")).to_json())
+        match fs_rename_with_retry(&old_owned, &new_owned) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                log_error!("Failed to rename: {}", err);
+                Err(
+                    Error::new(ErrorCode::InternalError, format!("Failed to rename: {err}"))
+                        .to_json(),
+                )
+            }
+        }
+    })
+    .await
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RenamePair {
+    pub old_path: String,
+    pub new_path: String,
+}
+
+fn normalize_batch_path_key(raw: &str) -> String {
+    let unified = raw.replace('\\', "/");
+    let mut collapsed = String::with_capacity(unified.len());
+    let mut prev_slash = false;
+    for (idx, ch) in unified.char_indices() {
+        if ch == '/' {
+            // Preserve leading UNC `//` prefix if present
+            if idx == 1 && unified.starts_with("//") {
+                collapsed.push('/');
+                prev_slash = true;
+                continue;
+            }
+            if !prev_slash {
+                collapsed.push('/');
+                prev_slash = true;
+            }
+        } else {
+            collapsed.push(ch);
+            prev_slash = false;
         }
     }
+    while collapsed.len() > 1 && collapsed.ends_with('/') && !collapsed.ends_with(":/") {
+        collapsed.pop();
+    }
+    #[cfg(windows)]
+    {
+        collapsed.to_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        collapsed
+    }
+}
+
+fn build_bulk_rename_temp_path(old_path: &Path, idx: usize) -> PathBuf {
+    let parent = old_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = std::process::id();
+    let candidate = parent.join(format!(".explr-bren-{pid}-{idx}.tmp"));
+    if fs::symlink_metadata(&candidate).is_err() {
+        return candidate;
+    }
+    let seq = ATOMIC_TEMP_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    parent.join(format!(".explr-bren-{pid}-{idx}-{seq}.tmp"))
+}
+
+fn bulk_rename_items_with_stage_fn<F>(
+    renames: Vec<RenamePair>,
+    mut stage_rename: F,
+) -> Result<Vec<RenamePair>, String>
+where
+    F: FnMut(usize, &Path, &Path) -> std::io::Result<()>,
+{
+    if renames.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut seen_sources = HashSet::with_capacity(renames.len());
+    let mut seen_targets = HashSet::with_capacity(renames.len());
+    #[cfg(unix)]
+    let mut source_inodes: HashSet<(u64, u64)> = HashSet::with_capacity(renames.len());
+    #[cfg(not(unix))]
+    let mut source_canons: HashSet<PathBuf> = HashSet::with_capacity(renames.len());
+
+    for pair in &renames {
+        let old_raw = pair.old_path.trim();
+        let new_raw = pair.new_path.trim();
+        if old_raw.is_empty()
+            || new_raw.is_empty()
+            || new_raw.ends_with('/')
+            || new_raw.ends_with('\\')
+        {
+            return Err(Error::new(
+                ErrorCode::InvalidInput,
+                format!(
+                    "Invalid rename pair: '{}' -> '{}'",
+                    pair.old_path, pair.new_path
+                ),
+            )
+            .to_json());
+        }
+
+        let raw_dest_name = match new_raw.rfind(['/', '\\']) {
+            Some(pos) => &new_raw[pos + 1..],
+            None => new_raw,
+        };
+        validate_single_entry_name(raw_dest_name).map_err(|err| err.to_json())?;
+
+        let old_path_obj = Path::new(&pair.old_path);
+        let new_path_obj = Path::new(&pair.new_path);
+
+        let old_md = fs::symlink_metadata(old_path_obj).map_err(|_| {
+            Error::new(
+                ErrorCode::ResourceNotFound,
+                format!("Source path does not exist: {}", pair.old_path),
+            )
+            .to_json()
+        })?;
+
+        let new_parent = new_path_obj
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        if !new_parent.exists() || !new_parent.is_dir() {
+            return Err(Error::new(
+                ErrorCode::ResourceNotFound,
+                format!(
+                    "Destination directory does not exist: {}",
+                    new_parent.display()
+                ),
+            )
+            .to_json());
+        }
+
+        let src_key = normalize_batch_path_key(&pair.old_path);
+        if !seen_sources.insert(src_key) {
+            return Err(Error::new(
+                ErrorCode::InvalidInput,
+                format!("Duplicate source path in rename batch: {}", pair.old_path),
+            )
+            .to_json());
+        }
+
+        let dst_key = normalize_batch_path_key(&pair.new_path);
+        if !seen_targets.insert(dst_key) {
+            return Err(Error::new(
+                ErrorCode::ResourceAlreadyExists,
+                format!(
+                    "Duplicate destination path in rename batch: {}",
+                    pair.new_path
+                ),
+            )
+            .to_json());
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            source_inodes.insert((old_md.dev(), old_md.ino()));
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = old_md;
+            if let Ok(canon) = fs::canonicalize(old_path_obj) {
+                source_canons.insert(canon);
+            }
+        }
+    }
+
+    // Verify no destination clobbers an existing file outside this batch's old_path set
+    for pair in &renames {
+        let new_path_obj = Path::new(&pair.new_path);
+        if let Ok(dst_md) = fs::symlink_metadata(new_path_obj) {
+            #[cfg(unix)]
+            let is_in_batch = {
+                use std::os::unix::fs::MetadataExt;
+                source_inodes.contains(&(dst_md.dev(), dst_md.ino()))
+            };
+            #[cfg(not(unix))]
+            let is_in_batch = {
+                let _ = dst_md;
+                match fs::canonicalize(new_path_obj) {
+                    Ok(canon_dst) => source_canons.contains(&canon_dst),
+                    Err(_) => seen_sources.contains(&normalize_batch_path_key(&pair.new_path)),
+                }
+            };
+
+            if !is_in_batch {
+                return Err(Error::new(
+                    ErrorCode::ResourceAlreadyExists,
+                    format!("Destination path already exists: {}", pair.new_path),
+                )
+                .to_json());
+            }
+        }
+    }
+
+    // Phase 1: Stage active renames to temporary sibling files (.explr-bren-<pid>-<idx>.tmp)
+    let mut staged: Vec<(PathBuf, PathBuf, PathBuf)> = Vec::with_capacity(renames.len());
+    for (idx, pair) in renames.iter().enumerate() {
+        if pair.old_path == pair.new_path {
+            continue;
+        }
+        let old_buf = PathBuf::from(&pair.old_path);
+        let new_buf = PathBuf::from(&pair.new_path);
+        let tmp_buf = build_bulk_rename_temp_path(&old_buf, idx);
+
+        if let Err(err) = stage_rename(idx, &old_buf, &tmp_buf) {
+            log_error!(
+                "Phase-1 bulk rename failed for '{}': {}; rolling back {} staged item(s)",
+                old_buf.display(),
+                err,
+                staged.len()
+            );
+            for (orig, tmp, _) in staged.iter().rev() {
+                let _ = fs_rename_with_retry(tmp, orig);
+            }
+            return Err(Error::new(
+                ErrorCode::InternalError,
+                format!("Failed to stage rename for '{}': {err}", pair.old_path),
+            )
+            .to_json());
+        }
+
+        staged.push((old_buf, tmp_buf, new_buf));
+    }
+
+    // Phase 2: Move all staged temporary sibling files into their final new_path destinations
+    for (i, (_orig, tmp_buf, new_buf)) in staged.iter().enumerate() {
+        if fs::symlink_metadata(new_buf).is_ok() {
+            for (_, prev_tmp, prev_dst) in staged[..i].iter().rev() {
+                let _ = fs_rename_with_retry(prev_dst, prev_tmp);
+            }
+            for (orig, tmp, _) in staged.iter().rev() {
+                let _ = fs_rename_with_retry(tmp, orig);
+            }
+            return Err(Error::new(
+                ErrorCode::ResourceAlreadyExists,
+                format!("Destination path already exists: {}", new_buf.display()),
+            )
+            .to_json());
+        }
+
+        if let Err(err) = fs_rename_with_retry(tmp_buf, new_buf) {
+            log_error!(
+                "Phase-2 bulk rename failed for '{}': {}; rolling back batch",
+                new_buf.display(),
+                err
+            );
+            for (_, prev_tmp, prev_dst) in staged[..i].iter().rev() {
+                let _ = fs_rename_with_retry(prev_dst, prev_tmp);
+            }
+            for (orig, tmp, _) in staged.iter().rev() {
+                let _ = fs_rename_with_retry(tmp, orig);
+            }
+            return Err(Error::new(
+                ErrorCode::InternalError,
+                format!(
+                    "Failed to finalize rename to '{}': {err}",
+                    new_buf.display()
+                ),
+            )
+            .to_json());
+        }
+    }
+
+    Ok(renames)
+}
+
+pub(crate) fn bulk_rename_items_sync(renames: Vec<RenamePair>) -> Result<Vec<RenamePair>, String> {
+    bulk_rename_items_with_stage_fn(renames, |_idx, from, to| fs_rename_with_retry(from, to))
+}
+
+#[tauri::command]
+pub async fn bulk_rename_items(renames: Vec<RenamePair>) -> Result<Vec<RenamePair>, String> {
+    run_blocking(move || bulk_rename_items_sync(renames)).await
 }
 
 /// Deletes a file at the given path. Returns a string if there was an error.
@@ -961,7 +2070,7 @@ pub async fn move_to_trash(path: &str) -> Result<(), String> {
     {
         let (tx, rx) = tokio::sync::oneshot::channel();
         std::thread::spawn(move || {
-            let res = trash::delete(&normalized_path).map_err(|err| {
+            let res = trash_delete_with_retry(&normalized_path).map_err(|err| {
                 log_error!("Failed to move file or directory to trash: {}", err);
                 Error::new(
                     ErrorCode::InternalError,
@@ -989,6 +2098,62 @@ pub async fn move_to_trash(path: &str) -> Result<(), String> {
                 Err(Error::new(
                     ErrorCode::InternalError,
                     format!("Failed to move file or directory to trash: {err}"),
+                )
+                .to_json())
+            }
+        })
+        .await
+    }
+}
+
+/// Moves multiple files or directories to the OS Recycle Bin / Trash in a single batch operation.
+#[tauri::command]
+pub async fn move_items_to_trash(paths: Vec<String>) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    let normalized: Vec<String> = paths
+        .into_iter()
+        .filter(|p| !p.trim().is_empty())
+        .map(|p| p.replace('/', "\\"))
+        .collect();
+    #[cfg(not(target_os = "windows"))]
+    let normalized: Vec<String> = paths.into_iter().filter(|p| !p.trim().is_empty()).collect();
+
+    if normalized.is_empty() {
+        return Ok(());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let res = trash_delete_all_with_retry(&normalized).map_err(|err| {
+                log_error!("Failed to move items to trash: {}", err);
+                Error::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to move items to trash: {err}"),
+                )
+                .to_json()
+            });
+            let _ = tx.send(res);
+        });
+        rx.await.map_err(|err| {
+            Error::new(
+                ErrorCode::InternalError,
+                format!("Background batch trash task failed: {err}"),
+            )
+            .to_json()
+        })?
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        run_blocking(move || match trash::delete_all(&normalized) {
+            Ok(_) => Ok(()),
+            Err(err) => {
+                log_error!("Failed to move items to trash: {}", err);
+                Err(Error::new(
+                    ErrorCode::InternalError,
+                    format!("Failed to move items to trash: {err}"),
                 )
                 .to_json())
             }
@@ -1062,7 +2227,10 @@ fn generate_unique_path_with_limit(
     ))
 }
 
-fn generate_unique_path_buf(original_path: &Path, is_dir: bool) -> Result<PathBuf, Error> {
+pub(crate) fn generate_unique_path_buf(
+    original_path: &Path,
+    is_dir: bool,
+) -> Result<PathBuf, Error> {
     generate_unique_path_with_limit(original_path, is_dir, MAX_UNIQUE_PATH_ATTEMPTS)
 }
 
@@ -1181,36 +2349,52 @@ impl<'a> CopyProgressTracker<'a> {
     }
 }
 
+#[cfg(test)]
 fn copy_single_file_buffered(
     src_path: &Path,
     dst_path: &Path,
-    mut tracker: Option<&mut CopyProgressTracker<'_>>,
+    tracker: Option<&mut CopyProgressTracker<'_>>,
 ) -> Result<u64, Error> {
+    copy_single_file_atomic(src_path, dst_path, false, tracker, None)
+}
+
+fn copy_single_file_atomic(
+    src_path: &Path,
+    dst_path: &Path,
+    overwrite: bool,
+    mut tracker: Option<&mut CopyProgressTracker<'_>>,
+    token: Option<&OperationToken>,
+) -> Result<u64, Error> {
+    if let Some(tok) = token {
+        tok.checkpoint()
+            .map_err(|msg| Error::new(ErrorCode::InternalError, msg))?;
+    }
     let mut src = fs::File::open(src_path).map_err(|err| {
         Error::new(
             ErrorCode::InternalError,
             format!("Failed to open source file '{}': {err}", src_path.display()),
         )
     })?;
-    let mut dst = fs::File::create(dst_path).map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!(
-                "Failed to create destination file '{}': {err}",
-                dst_path.display()
-            ),
-        )
-    })?;
+    let src_mtime = src.metadata().ok().and_then(|m| m.modified().ok());
     let item_name = src_path
         .file_name()
         .and_then(|n| n.to_str())
         .map(str::to_string);
-    let copied = copy_stream_with_progress(&mut src, &mut dst, |chunk| {
-        if let Some(ref mut tr) = tracker {
-            tr.bytes_done = tr.bytes_done.saturating_add(chunk);
-            tr.emit(item_name.clone(), false);
-        }
-    })
+
+    let copied = stream_reader_to_atomic_file(
+        &mut src,
+        dst_path,
+        overwrite,
+        src_mtime,
+        "explr-tmp",
+        token,
+        |chunk| {
+            if let Some(ref mut tr) = tracker {
+                tr.bytes_done = tr.bytes_done.saturating_add(chunk);
+                tr.emit(item_name.clone(), false);
+            }
+        },
+    )
     .map_err(|msg| Error::new(ErrorCode::InternalError, msg))?;
 
     if let Some(ref mut tr) = tracker {
@@ -1226,24 +2410,46 @@ pub async fn copy_file_or_dir(
     source_path: &str,
     destination_path: &str,
     operation_id: Option<String>,
+    overwrite: Option<bool>,
 ) -> Result<u64, String> {
     let src_owned = PathBuf::from(source_path);
     let dst_owned = PathBuf::from(destination_path);
-    run_blocking(move || match operation_id.as_deref() {
-        Some(op_id) if !op_id.trim().is_empty() => {
-            copy_file_or_dir_with_progress(&src_owned, &dst_owned, &app, op_id)
+    let should_overwrite = overwrite.unwrap_or(false);
+    run_blocking(move || {
+        let op_reg = OperationRegistration::register(operation_id.as_deref());
+        let op_token = op_reg.as_ref().map(|r| r.token());
+        match operation_id.as_deref().map(str::trim) {
+            Some(op_id) if !op_id.is_empty() => copy_file_or_dir_controlled(
+                &src_owned,
+                &dst_owned,
+                should_overwrite,
+                Some((&app, op_id)),
+                op_token,
+            ),
+            _ => copy_file_or_dir_controlled(
+                &src_owned,
+                &dst_owned,
+                should_overwrite,
+                None,
+                op_token,
+            ),
         }
-        _ => copy_file_or_dir_sync(&src_owned, &dst_owned),
     })
     .await
 }
 
-fn copy_file_or_dir_with_progress(
+pub(crate) fn copy_file_or_dir_controlled(
     source_path: &Path,
     destination_path: &Path,
-    app: &tauri::AppHandle,
-    operation_id: &str,
+    overwrite: bool,
+    progress_target: Option<(&tauri::AppHandle, &str)>,
+    token: Option<&OperationToken>,
 ) -> Result<u64, String> {
+    if let Some(tok) = token {
+        tok.checkpoint()
+            .map_err(|msg| Error::new(ErrorCode::InternalError, msg).to_json())?;
+    }
+
     if !source_path.exists() {
         log_error!("Source path does not exist: {}", source_path.display());
         return Err(Error::new(
@@ -1254,141 +2460,14 @@ fn copy_file_or_dir_with_progress(
     }
 
     let is_dir = source_path.is_dir();
-    let final_destination_path =
+    let final_destination_path = if overwrite {
+        destination_path.to_path_buf()
+    } else {
         generate_unique_path_buf(destination_path, is_dir).map_err(|err| {
-            log_error!("{}", err.custom_message);
-            err.to_json()
-        })?;
-
-    if is_dir {
-        if let Ok(canon_src) = fs::canonicalize(source_path) {
-            let dest_parent = final_destination_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."))
-                .canonicalize()
-                .ok();
-            if let Some(canon_dest_parent) = dest_parent {
-                if canon_dest_parent == canon_src || canon_dest_parent.starts_with(&canon_src) {
-                    return Err(Error::new(
-                        ErrorCode::InvalidInput,
-                        "Cannot copy a directory into itself or a subdirectory of itself"
-                            .to_string(),
-                    )
-                    .to_json());
-                }
-            }
-        }
-    }
-
-    let (bytes_total, items_total) = measure_copy_source(source_path);
-    let mut tracker = CopyProgressTracker::new(app, operation_id, bytes_total, items_total);
-    tracker.emit(
-        source_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .map(str::to_string),
-        true,
-    );
-
-    let total = if is_dir {
-        let mut visited = HashSet::new();
-        copy_dir_recursive_with_progress(
-            source_path,
-            &final_destination_path,
-            &mut visited,
-            &mut tracker,
-        )
-        .map_err(|err| {
             log_error!("{}", err.custom_message);
             err.to_json()
         })?
-    } else {
-        copy_single_file_buffered(source_path, &final_destination_path, Some(&mut tracker))
-            .map_err(|err| err.to_json())?
     };
-
-    tracker.emit(None, true);
-    Ok(total)
-}
-
-fn copy_dir_recursive_with_progress(
-    source_dir: &Path,
-    dest_dir: &Path,
-    visited: &mut HashSet<PathBuf>,
-    tracker: &mut CopyProgressTracker<'_>,
-) -> Result<u64, Error> {
-    let canon_src = fs::canonicalize(source_dir).map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!(
-                "Failed to resolve source directory '{}': {err}",
-                source_dir.display()
-            ),
-        )
-    })?;
-    if !visited.insert(canon_src) {
-        return Ok(0);
-    }
-    fs::create_dir_all(dest_dir).map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!("Failed to create destination directory: {err}"),
-        )
-    })?;
-
-    let mut total_size = 0;
-    let entries = read_dir(source_dir).map_err(|err| {
-        Error::new(
-            ErrorCode::InternalError,
-            format!("Failed to read source directory: {err}"),
-        )
-    })?;
-
-    for entry in entries {
-        let entry = entry.map_err(|err| {
-            Error::new(
-                ErrorCode::InternalError,
-                format!("Failed to read directory entry: {err}"),
-            )
-        })?;
-        let file_type = entry.file_type().map_err(|err| {
-            Error::new(
-                ErrorCode::InternalError,
-                format!("Failed to inspect directory entry type: {err}"),
-            )
-        })?;
-        if file_type.is_symlink() {
-            continue;
-        }
-        let entry_path = entry.path();
-        let dest_path = dest_dir.join(entry.file_name());
-        if file_type.is_file() {
-            total_size += copy_single_file_buffered(&entry_path, &dest_path, Some(tracker))?;
-        } else if file_type.is_dir() {
-            total_size +=
-                copy_dir_recursive_with_progress(&entry_path, &dest_path, visited, tracker)?;
-        }
-    }
-    Ok(total_size)
-}
-
-fn copy_file_or_dir_sync(source_path: &Path, destination_path: &Path) -> Result<u64, String> {
-    if !source_path.exists() {
-        log_error!("Source path does not exist: {}", source_path.display());
-        return Err(Error::new(
-            ErrorCode::InvalidInput,
-            format!("Source path does not exist: {}", source_path.display()),
-        )
-        .to_json());
-    }
-
-    let is_dir = source_path.is_dir();
-    let final_destination_path =
-        generate_unique_path_buf(destination_path, is_dir).map_err(|err| {
-            log_error!("{}", err.custom_message);
-            err.to_json()
-        })?;
 
     if is_dir {
         if let Ok(canon_src) = fs::canonicalize(source_path) {
@@ -1414,29 +2493,80 @@ fn copy_file_or_dir_sync(source_path: &Path, destination_path: &Path) -> Result<
                 }
             }
         }
+    } else if overwrite {
+        if let (Ok(canon_src), Ok(canon_dst)) = (
+            fs::canonicalize(source_path),
+            fs::canonicalize(&final_destination_path),
+        ) {
+            if canon_src == canon_dst {
+                return Err(Error::new(
+                    ErrorCode::InvalidInput,
+                    "Cannot overwrite a file with itself".to_string(),
+                )
+                .to_json());
+            }
+        }
+    }
 
+    let mut maybe_tracker = progress_target.map(|(app, op_id)| {
+        let (bytes_total, items_total) = measure_copy_source(source_path);
+        let mut tr = CopyProgressTracker::new(app, op_id, bytes_total, items_total);
+        tr.emit(
+            source_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string),
+            true,
+        );
+        tr
+    });
+
+    let total = if is_dir {
         let mut visited = HashSet::new();
-        copy_dir_recursive_sync(source_path, &final_destination_path, &mut visited).map_err(|err| {
+        copy_dir_recursive_controlled(
+            source_path,
+            &final_destination_path,
+            overwrite,
+            &mut visited,
+            maybe_tracker.as_mut(),
+            token,
+        )
+        .map_err(|err| {
             log_error!("{}", err.custom_message);
             err.to_json()
-        })
+        })?
     } else {
-        fs::copy(source_path, &final_destination_path).map_err(|err| {
-            log_error!("Failed to copy file: {}", err);
-            Error::new(
-                ErrorCode::InternalError,
-                format!("Failed to copy file: {err}"),
-            )
-            .to_json()
-        })
+        copy_single_file_atomic(
+            source_path,
+            &final_destination_path,
+            overwrite,
+            maybe_tracker.as_mut(),
+            token,
+        )
+        .map_err(|err| {
+            log_error!("{}", err.custom_message);
+            err.to_json()
+        })?
+    };
+
+    if let Some(ref mut tr) = maybe_tracker {
+        tr.emit(None, true);
     }
+    Ok(total)
 }
 
-fn copy_dir_recursive_sync(
+fn copy_dir_recursive_controlled(
     source_dir: &Path,
     dest_dir: &Path,
+    overwrite: bool,
     visited: &mut HashSet<PathBuf>,
+    mut tracker: Option<&mut CopyProgressTracker<'_>>,
+    token: Option<&OperationToken>,
 ) -> Result<u64, Error> {
+    if let Some(tok) = token {
+        tok.checkpoint()
+            .map_err(|msg| Error::new(ErrorCode::InternalError, msg))?;
+    }
     let canon_src = fs::canonicalize(source_dir).map_err(|err| {
         Error::new(
             ErrorCode::InternalError,
@@ -1446,12 +2576,9 @@ fn copy_dir_recursive_sync(
             ),
         )
     })?;
-
     if !visited.insert(canon_src) {
-        // Directory was already visited in this traversal (symlink / junction cycle)
         return Ok(0);
     }
-
     fs::create_dir_all(dest_dir).map_err(|err| {
         Error::new(
             ErrorCode::InternalError,
@@ -1460,7 +2587,6 @@ fn copy_dir_recursive_sync(
     })?;
 
     let mut total_size = 0;
-
     let entries = read_dir(source_dir).map_err(|err| {
         Error::new(
             ErrorCode::InternalError,
@@ -1469,43 +2595,52 @@ fn copy_dir_recursive_sync(
     })?;
 
     for entry in entries {
+        if let Some(tok) = token {
+            tok.checkpoint()
+                .map_err(|msg| Error::new(ErrorCode::InternalError, msg))?;
+        }
         let entry = entry.map_err(|err| {
             Error::new(
                 ErrorCode::InternalError,
                 format!("Failed to read directory entry: {err}"),
             )
         })?;
-
         let file_type = entry.file_type().map_err(|err| {
             Error::new(
                 ErrorCode::InternalError,
                 format!("Failed to inspect directory entry type: {err}"),
             )
         })?;
-
-        // Never follow symlinks / junctions during recursive directory copy
         if file_type.is_symlink() {
             continue;
         }
-
         let entry_path = entry.path();
         let dest_path = dest_dir.join(entry.file_name());
-
         if file_type.is_file() {
-            let size = fs::copy(&entry_path, &dest_path).map_err(|err| {
-                Error::new(
-                    ErrorCode::InternalError,
-                    format!("Failed to copy file '{}': {err}", entry_path.display()),
-                )
-            })?;
-            total_size += size;
+            total_size += copy_single_file_atomic(
+                &entry_path,
+                &dest_path,
+                overwrite,
+                tracker.as_deref_mut(),
+                token,
+            )?;
         } else if file_type.is_dir() {
-            let sub_size = copy_dir_recursive_sync(&entry_path, &dest_path, visited)?;
-            total_size += sub_size;
+            total_size += copy_dir_recursive_controlled(
+                &entry_path,
+                &dest_path,
+                overwrite,
+                visited,
+                tracker.as_deref_mut(),
+                token,
+            )?;
         }
     }
-
     Ok(total_size)
+}
+
+#[cfg(test)]
+fn copy_file_or_dir_sync(source_path: &Path, destination_path: &Path) -> Result<u64, String> {
+    copy_file_or_dir_controlled(source_path, destination_path, false, None, None)
 }
 
 /// Zips files and directories to a destination zip file.
@@ -1859,7 +2994,7 @@ fn validate_zip_entry_path(raw_name: &str, enclosed: Option<PathBuf>) -> Result<
 }
 
 /// Verifies that no existing component along `target` under `base_dir` is a symlink.
-fn ensure_no_symlink_components(base_dir: &Path, target: &Path) -> Result<(), Error> {
+pub(crate) fn ensure_no_symlink_components(base_dir: &Path, target: &Path) -> Result<(), Error> {
     if let Ok(rel) = target.strip_prefix(base_dir) {
         let mut cur = base_dir.to_path_buf();
         for comp in rel.components() {
@@ -2185,7 +3320,7 @@ fn unzip_with_limits_sync(
                 drop(outfile);
 
                 if written > remaining_budget {
-                    let _ = fs::remove_file(&unique_outpath);
+                    let _ = fs_remove_file_with_retry(&unique_outpath);
                     log_error!("Zip extraction exceeded maximum allowed uncompressed bytes");
                     return Err(Error::new(
                         ErrorCode::InvalidInput,
@@ -2641,7 +3776,7 @@ mod tests_file_system_operation_commands {
         println!("Sub File 2 created: {sub_file2_path:?}");
 
         // Call the open_directory function
-        let result = open_directory(temp_dir.path().to_str().unwrap().to_string()).await;
+        let result = open_directory(temp_dir.path().to_str().unwrap().to_string(), None).await;
 
         // Verify that the operation was successful
         assert!(result.is_ok(), "Failed to open directory: {result:?}");
@@ -2673,7 +3808,7 @@ mod tests_file_system_operation_commands {
         );
 
         // Verify subdirectory contents
-        let subdir_result = open_directory(sub_dir_path.to_str().unwrap().to_string()).await;
+        let subdir_result = open_directory(sub_dir_path.to_str().unwrap().to_string(), None).await;
         assert!(
             subdir_result.is_ok(),
             "Failed to open subdirectory: {subdir_result:?}"
@@ -2714,7 +3849,7 @@ mod tests_file_system_operation_commands {
         test_path.push("open_directory_test.txt");
 
         // Open the file and read its contents
-        let result = open_directory(test_path.to_str().unwrap().to_string()).await;
+        let result = open_directory(test_path.to_str().unwrap().to_string(), None).await;
 
         // Verify that the operation was successful
         assert!(
@@ -2759,7 +3894,7 @@ mod tests_file_system_operation_commands {
         assert!(test_path.exists(), "Test file should exist before reading");
 
         // Open the file and read its contents
-        let result = open_directory(test_path.to_str().unwrap().to_string()).await;
+        let result = open_directory(test_path.to_str().unwrap().to_string(), None).await;
 
         // Verify that the operation was successful
         assert!(
@@ -3805,7 +4940,7 @@ mod tests_file_system_operation_commands {
             std::os::unix::fs::symlink(root.join("nonexistent_target"), root.join("broken_link"))
                 .unwrap();
 
-            let json = open_directory(root.to_str().unwrap().to_string())
+            let json = open_directory(root.to_str().unwrap().to_string(), None)
                 .await
                 .expect("open_directory should succeed");
             let entries: Entries = serde_json::from_str(&json).unwrap();
@@ -3957,5 +5092,594 @@ mod tests_file_system_operation_commands {
         assert_eq!(stats.total_files, 2);
         assert_eq!(stats.total_folders, 1);
         assert!(!stats.truncated);
+    }
+
+    // =========================================================================
+    // Block A (v0.3.0): Fast Win32 Enumeration, Reparse/Junctions & Async Child Counts
+    // =========================================================================
+
+    #[tokio::test]
+    async fn block_a_open_directory_1500_files_fast_listing_and_skip_child_counts() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root = temp_dir.path();
+
+        // Verify Win32 search pattern preserves trailing backslash on both `C:\` and `\\?\C:\`
+        let encode_nul = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"C:\")),
+            encode_nul(r"C:\*")
+        );
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\")),
+            encode_nul(r"\\?\C:\*")
+        );
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\\")),
+            encode_nul(r"\\?\C:\*")
+        );
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"\\server\share\")),
+            encode_nul(r"\\server\share\*")
+        );
+
+        for i in 0..1500usize {
+            let file_path = root.join(format!("item_{i:04}.dat"));
+            let payload = vec![b'x'; (i % 17) + 1];
+            fs::write(&file_path, &payload).unwrap();
+            if i == 7 {
+                let mut perms = fs::metadata(&file_path).unwrap().permissions();
+                perms.set_readonly(true);
+                fs::set_permissions(&file_path, perms).unwrap();
+            }
+        }
+
+        let sub_a = root.join("sub_alpha");
+        let sub_b = root.join("sub_beta");
+        fs::create_dir(&sub_a).unwrap();
+        fs::create_dir(&sub_b).unwrap();
+        fs::write(sub_a.join("f1.txt"), "1").unwrap();
+        fs::write(sub_a.join("f2.txt"), "2").unwrap();
+        fs::create_dir(sub_a.join("nested")).unwrap();
+        fs::write(sub_b.join("only.txt"), "only").unwrap();
+
+        // 1) Fast path: skip_child_counts = Some(true) leaves sub counts at 0
+        let fast_json = open_directory(root.to_string_lossy().into_owned(), Some(true))
+            .await
+            .expect("open_directory with skip_child_counts=true should succeed");
+        let fast_entries: Entries = serde_json::from_str(&fast_json).unwrap();
+        assert_eq!(fast_entries.files.len(), 1500);
+        assert_eq!(fast_entries.directories.len(), 2);
+        for dir in &fast_entries.directories {
+            assert_eq!(dir.sub_file_count, 0);
+            assert_eq!(dir.sub_dir_count, 0);
+        }
+
+        // Verify size, readonly attribute, and UTC timestamps match std::fs::metadata
+        let sample = fast_entries
+            .files
+            .iter()
+            .find(|f| f.name == "item_0007.dat")
+            .expect("item_0007.dat must be present");
+        let sample_path = root.join("item_0007.dat");
+        let std_md = fs::metadata(&sample_path).unwrap();
+        assert_eq!(sample.size_in_bytes, std_md.len());
+        assert!(!sample.is_symlink);
+        #[cfg(target_os = "windows")]
+        {
+            assert_eq!(sample.access_rights_as_string, "r--r--r--");
+            assert_eq!(sample.access_rights_as_number, 0o444);
+        }
+        assert_eq!(
+            sample.last_modified,
+            format_system_time(std_md.modified().unwrap())
+        );
+
+        // Clean up readonly attribute so TempDir removal succeeds on Windows
+        #[cfg(target_os = "windows")]
+        #[allow(clippy::permissions_set_readonly_false)]
+        {
+            let mut writable = fs::metadata(&sample_path).unwrap().permissions();
+            writable.set_readonly(false);
+            let _ = fs::set_permissions(&sample_path, writable);
+        }
+
+        // 2) Backward-compatible path: skip_child_counts = None (and open_directory_sync) computes counts
+        let full_json = open_directory_sync(root.to_str().unwrap())
+            .expect("open_directory_sync should succeed");
+        let full_entries: Entries = serde_json::from_str(&full_json).unwrap();
+        let dir_a = full_entries
+            .directories
+            .iter()
+            .find(|d| d.name == "sub_alpha")
+            .unwrap();
+        assert_eq!((dir_a.sub_file_count, dir_a.sub_dir_count), (2, 1));
+        let dir_b = full_entries
+            .directories
+            .iter()
+            .find(|d| d.name == "sub_beta")
+            .unwrap();
+        assert_eq!((dir_b.sub_file_count, dir_b.sub_dir_count), (1, 0));
+
+        // 3) Async get_directory_child_counts hydrates exact counts & cancels stale generations
+        let batch_paths = vec![
+            sub_a.to_string_lossy().into_owned(),
+            sub_b.to_string_lossy().into_owned(),
+        ];
+        let hydrated = get_directory_child_counts(batch_paths.clone())
+            .await
+            .expect("get_directory_child_counts should succeed");
+        assert_eq!(
+            hydrated.get(&sub_a.to_string_lossy().into_owned()),
+            Some(&(2, 1))
+        );
+        assert_eq!(
+            hydrated.get(&sub_b.to_string_lossy().into_owned()),
+            Some(&(1, 0))
+        );
+
+        // Stale generation is cooperatively cancelled immediately
+        let current_gen = CHILD_COUNTS_GEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let cancelled = get_directory_child_counts_sync(batch_paths, current_gen).unwrap();
+        assert!(
+            cancelled.is_empty(),
+            "Superseded generation should cancel immediately"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[tokio::test]
+    async fn block_a_windows_reparse_junction_broken_link_and_access_denied_fallback() {
+        let temp_dir = tempfile::tempdir().expect("create temp dir");
+        let root = temp_dir.path();
+
+        // Verify Win32 search pattern preserves trailing backslash on both `C:\` and `\\?\C:\`
+        let encode_nul = |s: &str| -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() };
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"C:\")),
+            encode_nul(r"C:\*")
+        );
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\")),
+            encode_nul(r"\\?\C:\*")
+        );
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"\\?\C:\\")),
+            encode_nul(r"\\?\C:\*")
+        );
+        assert_eq!(
+            win32_fast_dir::build_search_pattern(Path::new(r"\\server\share\")),
+            encode_nul(r"\\server\share\*")
+        );
+
+        let target_dir = temp_dir.path().join("real_target");
+        fs::create_dir(&target_dir).unwrap();
+        fs::write(target_dir.join("inside.txt"), "junction payload").unwrap();
+        fs::create_dir(target_dir.join("inside_sub")).unwrap();
+
+        let listing_dir = root.join("listing");
+        fs::create_dir(&listing_dir).unwrap();
+        let junction_path = listing_dir.join("valid_junction");
+
+        // Create an NTFS directory junction without requiring admin privileges
+        let mklink_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                junction_path.to_str().unwrap(),
+                target_dir.to_str().unwrap(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(mklink_ok, "cmd /C mklink /J should succeed in temp_dir");
+
+        // Create a broken junction pointing to a deleted target
+        let doomed_target = temp_dir.path().join("doomed_target");
+        fs::create_dir(&doomed_target).unwrap();
+        let broken_junction = listing_dir.join("broken_junction");
+        let broken_ok = std::process::Command::new("cmd")
+            .args([
+                "/C",
+                "mklink",
+                "/J",
+                broken_junction.to_str().unwrap(),
+                doomed_target.to_str().unwrap(),
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+        assert!(
+            broken_ok,
+            "cmd /C mklink /J for broken_junction should succeed"
+        );
+        fs::remove_dir(&doomed_target).unwrap();
+
+        let json = open_directory(listing_dir.to_string_lossy().into_owned(), Some(false))
+            .await
+            .expect("open_directory on listing_dir should succeed");
+        let entries: Entries = serde_json::from_str(&json).unwrap();
+
+        let valid_j = entries
+            .directories
+            .iter()
+            .find(|d| d.name == "valid_junction")
+            .expect("valid_junction must classify as directory");
+        assert!(
+            valid_j.is_symlink,
+            "valid_junction must have is_symlink=true"
+        );
+        assert_eq!((valid_j.sub_file_count, valid_j.sub_dir_count), (1, 1));
+
+        let broken_j = entries
+            .files
+            .iter()
+            .find(|f| f.name == "broken_junction")
+            .expect("broken_junction must surface in files");
+        assert!(
+            broken_j.is_symlink,
+            "broken_junction must have is_symlink=true"
+        );
+
+        // Deny FILE_LIST_DIRECTORY (RD) on the junction reparse point itself (like Windows system junctions)
+        // while keeping `target_dir` readable, and verify fallback keeps paths rooted under `junction_path`.
+        let deny_ok = std::process::Command::new("icacls")
+            .args([
+                junction_path.to_str().unwrap(),
+                "/L",
+                "/deny",
+                "*S-1-1-0:(RD)",
+            ])
+            .output()
+            .map(|o| o.status.success())
+            .unwrap_or(false);
+
+        if deny_ok {
+            let j_json_res =
+                open_directory(junction_path.to_string_lossy().into_owned(), Some(false)).await;
+            let counts_on_denied_j = count_subentries_single_pass(&junction_path);
+
+            // Always reset ACL before assertions so TempDir cleanup never fails
+            let _ = std::process::Command::new("icacls")
+                .args([junction_path.to_str().unwrap(), "/L", "/reset"])
+                .output();
+
+            let j_json =
+                j_json_res.expect("open_directory should fall back to readable junction target");
+            let j_entries: Entries = serde_json::from_str(&j_json).unwrap();
+            assert_eq!(j_entries.files.len(), 1);
+            assert_eq!(j_entries.directories.len(), 1);
+            assert_eq!(
+                Path::new(&j_entries.files[0].path),
+                junction_path.join("inside.txt"),
+                "Returned file path must remain rooted under junction_path"
+            );
+            assert_eq!(
+                Path::new(&j_entries.directories[0].path),
+                junction_path.join("inside_sub"),
+                "Returned directory path must remain rooted under junction_path"
+            );
+            assert_eq!(counts_on_denied_j, (1, 1));
+        }
+    }
+
+    struct FailingMidStreamReader {
+        emitted: usize,
+        fail_after: usize,
+    }
+
+    impl Read for FailingMidStreamReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.emitted >= self.fail_after {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated mid-stream I/O drop",
+                ));
+            }
+            let n = buf.len().min(self.fail_after - self.emitted);
+            buf[..n].fill(b'X');
+            self.emitted += n;
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn block_c_atomic_copy_preserves_mtime_and_protects_target_on_cancel_or_error() {
+        let dir = tempdir().expect("create temp dir");
+        let src = dir.path().join("source.bin");
+        let dst = dir.path().join("target.bin");
+
+        let src_payload = vec![b'N'; 600 * 1024]; // > 2 chunks of 256 KiB
+        fs::write(&src, &src_payload).unwrap();
+        let custom_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_123);
+        {
+            let f = fs::OpenOptions::new().write(true).open(&src).unwrap();
+            f.set_modified(custom_mtime).unwrap();
+        }
+        let expected_src_mtime = fs::metadata(&src).unwrap().modified().unwrap();
+
+        // Seed existing destination file that MUST survive failed/cancelled overwrites
+        let original_target_bytes = b"ORIGINAL-INTACT-DESTINATION-DATA";
+        fs::write(&dst, original_target_bytes).unwrap();
+        let orig_dst_mtime = std::time::UNIX_EPOCH + Duration::from_secs(1_650_000_000);
+        {
+            let f = fs::OpenOptions::new().write(true).open(&dst).unwrap();
+            f.set_modified(orig_dst_mtime).unwrap();
+        }
+        let expected_orig_dst_mtime = fs::metadata(&dst).unwrap().modified().unwrap();
+
+        // 1) Mid-stream cancellation during overwrite preserves original target & removes temp sibling
+        let token = OperationToken::new();
+        let mut seen_chunks = 0usize;
+        let mut src_file = fs::File::open(&src).unwrap();
+        let cancel_res = stream_reader_to_atomic_file(
+            &mut src_file,
+            &dst,
+            true,
+            Some(expected_src_mtime),
+            "explr-tmp",
+            Some(&token),
+            |_chunk| {
+                seen_chunks += 1;
+                if seen_chunks == 1 {
+                    token.cancel();
+                }
+            },
+        );
+        assert_eq!(cancel_res, Err("Operation cancelled".to_string()));
+        assert_eq!(fs::read(&dst).unwrap(), original_target_bytes);
+        assert_eq!(
+            fs::metadata(&dst).unwrap().modified().unwrap(),
+            expected_orig_dst_mtime
+        );
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".explr-tmp-"))
+            .collect();
+        assert!(
+            leftover_tmps.is_empty(),
+            "All .explr-tmp-* sibling files must be deleted after cancellation"
+        );
+
+        // 2) Mid-stream reader error during overwrite preserves original target & removes temp sibling
+        let mut failing_reader = FailingMidStreamReader {
+            emitted: 0,
+            fail_after: 300 * 1024,
+        };
+        let err_res = stream_reader_to_atomic_file(
+            &mut failing_reader,
+            &dst,
+            true,
+            None,
+            "explr-tmp",
+            None,
+            |_| {},
+        );
+        assert!(err_res.is_err());
+        assert_eq!(fs::read(&dst).unwrap(), original_target_bytes);
+        let leftover_after_err: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".explr-tmp-"))
+            .collect();
+        assert!(leftover_after_err.is_empty());
+
+        // 3) Successful atomic overwrite replaces contents cleanly and preserves source mtime
+        let ok_bytes = copy_file_or_dir_controlled(&src, &dst, true, None, None)
+            .expect("atomic overwrite should succeed");
+        assert_eq!(ok_bytes, src_payload.len() as u64);
+        assert_eq!(fs::read(&dst).unwrap(), src_payload);
+        let final_dst_mtime = fs::metadata(&dst).unwrap().modified().unwrap();
+        let diff = final_dst_mtime
+            .duration_since(expected_src_mtime)
+            .unwrap_or_else(|e| e.duration());
+        assert!(
+            diff <= Duration::from_secs(2),
+            "Destination mtime ({final_dst_mtime:?}) must match source mtime ({expected_src_mtime:?})"
+        );
+    }
+
+    #[test]
+    fn block_c_transient_sharing_violation_retry_recovers_and_stops_after_budget() {
+        let mut calls = 0usize;
+        let recovered = retry_io_with_delays(
+            || {
+                calls += 1;
+                if calls <= 2 {
+                    Err(std::io::Error::from_raw_os_error(
+                        WIN32_ERROR_SHARING_VIOLATION,
+                    ))
+                } else {
+                    Ok("renamed")
+                }
+            },
+            &[1, 1, 1],
+        );
+        assert_eq!(recovered.unwrap(), "renamed");
+        assert_eq!(calls, 3);
+
+        // Exhausting all 3 retries returns the original sharing violation error
+        let mut perm_calls = 0usize;
+        let exhausted: std::io::Result<()> = retry_io_with_delays(
+            || {
+                perm_calls += 1;
+                Err(std::io::Error::from_raw_os_error(
+                    WIN32_ERROR_LOCK_VIOLATION,
+                ))
+            },
+            &[1, 1, 1],
+        );
+        assert_eq!(
+            exhausted.unwrap_err().raw_os_error(),
+            Some(WIN32_ERROR_LOCK_VIOLATION)
+        );
+        assert_eq!(perm_calls, 4);
+    }
+
+    #[test]
+    fn block_d_bulk_rename_overlapping_chain_and_undo_reversal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let a1 = dir.path().join("a1.txt");
+        let a2 = dir.path().join("a2.txt");
+        let a3 = dir.path().join("a3.txt");
+
+        fs::write(&a1, b"payload-one").unwrap();
+        fs::write(&a2, b"payload-two").unwrap();
+
+        let batch = vec![
+            RenamePair {
+                old_path: a1.to_string_lossy().into_owned(),
+                new_path: a2.to_string_lossy().into_owned(),
+            },
+            RenamePair {
+                old_path: a2.to_string_lossy().into_owned(),
+                new_path: a3.to_string_lossy().into_owned(),
+            },
+        ];
+
+        let applied =
+            bulk_rename_items_sync(batch.clone()).expect("overlapping chain must succeed");
+        assert_eq!(applied, batch);
+        assert!(!a1.exists(), "a1.txt should have moved to a2.txt");
+        assert_eq!(fs::read(&a2).unwrap(), b"payload-one");
+        assert_eq!(fs::read(&a3).unwrap(), b"payload-two");
+
+        // No temporary staging files left behind
+        let leftover_tmps: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".explr-bren-"))
+            .collect();
+        assert!(leftover_tmps.is_empty());
+
+        // Reverse the batch for atomic Undo (new_path -> old_path)
+        let undo_batch: Vec<RenamePair> = applied
+            .into_iter()
+            .map(|p| RenamePair {
+                old_path: p.new_path,
+                new_path: p.old_path,
+            })
+            .collect();
+        bulk_rename_items_sync(undo_batch).expect("undo reversal batch must succeed");
+
+        assert_eq!(fs::read(&a1).unwrap(), b"payload-one");
+        assert_eq!(fs::read(&a2).unwrap(), b"payload-two");
+        assert!(!a3.exists());
+    }
+
+    #[test]
+    fn block_d_bulk_rename_case_only_rename() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let lower = dir.path().join("report_2026.sql");
+        let upper = dir.path().join("REPORT_2026.SQL");
+        fs::write(&lower, b"SELECT 1;").unwrap();
+
+        let applied = bulk_rename_items_sync(vec![RenamePair {
+            old_path: lower.to_string_lossy().into_owned(),
+            new_path: upper.to_string_lossy().into_owned(),
+        }])
+        .expect("case-only bulk rename must succeed");
+        assert_eq!(applied.len(), 1);
+        assert_eq!(fs::read(&upper).unwrap(), b"SELECT 1;");
+
+        let actual_names: Vec<String> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(actual_names, vec!["REPORT_2026.SQL".to_string()]);
+    }
+
+    #[test]
+    fn block_d_bulk_rename_collision_rejection_and_mid_stage_rollback_without_data_loss() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let f1 = dir.path().join("item1.sql");
+        let f2 = dir.path().join("item2.sql");
+        let bystander = dir.path().join("existing_bystander.sql");
+
+        fs::write(&f1, b"content-1").unwrap();
+        fs::write(&f2, b"content-2").unwrap();
+        fs::write(&bystander, b"do-not-clobber").unwrap();
+
+        // 1) Clobbering an unselected existing file is rejected without touching any files
+        let clobber_err = bulk_rename_items_sync(vec![
+            RenamePair {
+                old_path: f1.to_string_lossy().into_owned(),
+                new_path: dir
+                    .path()
+                    .join("renamed1.sql")
+                    .to_string_lossy()
+                    .into_owned(),
+            },
+            RenamePair {
+                old_path: f2.to_string_lossy().into_owned(),
+                new_path: bystander.to_string_lossy().into_owned(),
+            },
+        ]);
+        assert!(
+            clobber_err.is_err(),
+            "clobbering unselected file must be rejected"
+        );
+        assert_eq!(fs::read(&f1).unwrap(), b"content-1");
+        assert_eq!(fs::read(&f2).unwrap(), b"content-2");
+        assert_eq!(fs::read(&bystander).unwrap(), b"do-not-clobber");
+        assert!(!dir.path().join("renamed1.sql").exists());
+
+        // 2) Duplicate target names within the batch are rejected
+        let dup_target = dir.path().join("same_target.sql");
+        let dup_err = bulk_rename_items_sync(vec![
+            RenamePair {
+                old_path: f1.to_string_lossy().into_owned(),
+                new_path: dup_target.to_string_lossy().into_owned(),
+            },
+            RenamePair {
+                old_path: f2.to_string_lossy().into_owned(),
+                new_path: dup_target.to_string_lossy().into_owned(),
+            },
+        ]);
+        assert!(dup_err.is_err(), "duplicate target paths must be rejected");
+        assert_eq!(fs::read(&f1).unwrap(), b"content-1");
+        assert_eq!(fs::read(&f2).unwrap(), b"content-2");
+
+        // 3) Phase-1 failure on item #1 rolls back item #0 cleanly from .explr-bren-* temp sibling
+        let stage_fail_res = bulk_rename_items_with_stage_fn(
+            vec![
+                RenamePair {
+                    old_path: f1.to_string_lossy().into_owned(),
+                    new_path: f2.to_string_lossy().into_owned(),
+                },
+                RenamePair {
+                    old_path: f2.to_string_lossy().into_owned(),
+                    new_path: dir.path().join("item3.sql").to_string_lossy().into_owned(),
+                },
+            ],
+            |idx, from, to| {
+                if idx == 1 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated lock failure on second item",
+                    ))
+                } else {
+                    fs_rename_with_retry(from, to)
+                }
+            },
+        );
+        assert!(
+            stage_fail_res.is_err(),
+            "simulated phase-1 failure must return Err"
+        );
+        assert_eq!(fs::read(&f1).unwrap(), b"content-1");
+        assert_eq!(fs::read(&f2).unwrap(), b"content-2");
+        assert!(!dir.path().join("item3.sql").exists());
+        let leftover: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".explr-bren-"))
+            .collect();
+        assert!(
+            leftover.is_empty(),
+            "rollback must leave zero .explr-bren-*.tmp files"
+        );
     }
 }

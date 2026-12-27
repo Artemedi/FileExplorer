@@ -2,6 +2,9 @@ import React, { useState, useEffect, useRef } from 'react';
 import { useHistory } from '../../providers/HistoryProvider';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useSftp } from '../../providers/SftpProvider';
+import { getDirectoryPath, getFileName } from '../../utils/pathUtils';
+import { isArchivePath, parseArchivePath, buildArchivePath } from '../../utils/archivePaths';
+import { isWildcardAddressPattern } from '../../utils/wildcardFilter';
 import './pathBreadcrumb.css';
 
 /**
@@ -13,7 +16,7 @@ import './pathBreadcrumb.css';
  * @param {boolean} [props.isVisible=true] - Whether the breadcrumb is visible
  * @returns {React.ReactElement} PathBreadcrumb component
  */
-const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
+const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch, onFilterPattern }) => {
     const { currentPath, navigateTo } = useHistory();
     const { loadDirectory, currentDirData } = useFileSystem();
     const { isSftpPath, parseSftpPath, createSftpUrl, createSftpPath, sftpConnections } = useSftp();
@@ -39,11 +42,105 @@ const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
      *
      * @returns {Array<{name: string, path: string, displayPath?: string}>} Array of path segments with display name and full path
      */
+    const appendLocalPathSegments = (localPath, target) => {
+        if (!localPath) return;
+        if (/^[a-zA-Z]:/.test(localPath)) {
+            const normalized = localPath.replace(/\//g, '\\');
+            const driveLetter = normalized.substring(0, 2);
+            const rest = normalized.substring(2).replace(/^\\+/, '');
+            target.push({
+                name: driveLetter,
+                path: driveLetter + '\\',
+            });
+            if (rest) {
+                const parts = rest.split('\\').filter(Boolean);
+                let accum = driveLetter + '\\';
+                for (let i = 0; i < parts.length; i++) {
+                    accum += (i === 0 ? '' : '\\') + parts[i];
+                    target.push({
+                        name: parts[i],
+                        path: accum,
+                    });
+                }
+            }
+        } else if (localPath.startsWith('\\\\') || localPath.startsWith('//')) {
+            const normalized = localPath.replace(/\//g, '\\');
+            const parts = normalized.replace(/^\\+/, '').split('\\').filter(Boolean);
+            if (parts.length >= 2) {
+                const shareRoot = `\\\\${parts[0]}\\${parts[1]}`;
+                target.push({
+                    name: shareRoot,
+                    path: shareRoot,
+                });
+                let accum = shareRoot;
+                for (let i = 2; i < parts.length; i++) {
+                    accum += '\\' + parts[i];
+                    target.push({
+                        name: parts[i],
+                        path: accum,
+                    });
+                }
+            } else if (parts.length === 1) {
+                const serverRoot = `\\\\${parts[0]}`;
+                target.push({
+                    name: serverRoot,
+                    path: serverRoot,
+                });
+            }
+        } else {
+            const parts = localPath.split('/');
+            let currentSegment = '';
+            if (parts[0] === '') {
+                target.push({
+                    name: '/',
+                    path: '/',
+                });
+                parts.shift();
+            }
+            for (let i = 0; i < parts.length; i++) {
+                if (!parts[i]) continue;
+                currentSegment += '/' + parts[i];
+                target.push({
+                    name: parts[i],
+                    path: currentSegment,
+                });
+            }
+        }
+    };
+
     const getPathSegments = () => {
         if (!currentPath) return [];
 
         const segments = [];
-        let currentSegment = '';
+
+        // Handle virtual archive paths (archive:<archivePath>::/<innerPath>)
+        if (isArchivePath(currentPath)) {
+            const parsed = parseArchivePath(currentPath);
+            if (parsed) {
+                const hostDir = getDirectoryPath(parsed.archivePath);
+                if (hostDir) {
+                    appendLocalPathSegments(hostDir, segments);
+                }
+                const archiveFileName = getFileName(parsed.archivePath) || parsed.archivePath;
+                segments.push({
+                    name: `📦 ${archiveFileName}`,
+                    path: buildArchivePath(parsed.archivePath, ''),
+                    isArchiveBadge: true,
+                });
+                if (parsed.innerPath) {
+                    const innerParts = parsed.innerPath.split('/').filter(Boolean);
+                    let accumInner = '';
+                    for (let i = 0; i < innerParts.length; i++) {
+                        accumInner += (i === 0 ? '' : '/') + innerParts[i];
+                        segments.push({
+                            name: innerParts[i],
+                            path: buildArchivePath(parsed.archivePath, accumInner),
+                        });
+                    }
+                }
+                return segments;
+            }
+        }
 
         // Handle SFTP paths (sftp:connectionName:remotePath)
         if (isSftpPath(currentPath)) {
@@ -75,81 +172,8 @@ const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
                     }
                 }
             }
-        }
-        // Handle Windows paths (e.g., C:\path\to\folder or C:/path/to/folder or C:)
-        else if (/^[a-zA-Z]:/.test(currentPath)) {
-            const normalized = currentPath.replace(/\//g, '\\');
-            const driveLetter = normalized.substring(0, 2); // e.g. "C:"
-            const rest = normalized.substring(2).replace(/^\\+/, '');
-
-            // Add the drive letter
-            segments.push({
-                name: driveLetter,
-                path: driveLetter + '\\',
-            });
-
-            // Add each subsequent path part
-            if (rest) {
-                const parts = rest.split('\\').filter(Boolean);
-                let accum = driveLetter + '\\';
-                for (let i = 0; i < parts.length; i++) {
-                    accum += (i === 0 ? '' : '\\') + parts[i];
-                    segments.push({
-                        name: parts[i],
-                        path: accum,
-                    });
-                }
-            }
-        }
-        // Handle UNC paths (\\server\share\dir or //server/share/dir)
-        else if (currentPath.startsWith('\\\\') || currentPath.startsWith('//')) {
-            const normalized = currentPath.replace(/\//g, '\\');
-            const parts = normalized.replace(/^\\+/, '').split('\\').filter(Boolean);
-            if (parts.length >= 2) {
-                const shareRoot = `\\\\${parts[0]}\\${parts[1]}`;
-                segments.push({
-                    name: shareRoot,
-                    path: shareRoot,
-                });
-                let accum = shareRoot;
-                for (let i = 2; i < parts.length; i++) {
-                    accum += '\\' + parts[i];
-                    segments.push({
-                        name: parts[i],
-                        path: accum,
-                    });
-                }
-            } else if (parts.length === 1) {
-                const serverRoot = `\\\\${parts[0]}`;
-                segments.push({
-                    name: serverRoot,
-                    path: serverRoot,
-                });
-            }
-        }
-        // Handle Unix paths (/path/to/folder)
-        else {
-            const parts = currentPath.split('/');
-
-            // Handle root directory
-            if (parts[0] === '') {
-                segments.push({
-                    name: '/',
-                    path: '/',
-                });
-                parts.shift(); // Remove empty string from beginning
-            }
-
-            // Add the rest of the path
-            for (let i = 0; i < parts.length; i++) {
-                if (!parts[i]) continue;
-
-                currentSegment += '/' + parts[i];
-                segments.push({
-                    name: parts[i],
-                    path: currentSegment,
-                });
-            }
+        } else {
+            appendLocalPathSegments(currentPath, segments);
         }
 
         return segments;
@@ -224,6 +248,20 @@ const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
         if (e.key === 'Enter') {
             e.preventDefault();
             setIsEditing(false);
+
+            const trimmed = (editValue || '').trim();
+            if (isWildcardAddressPattern(trimmed)) {
+                setEditValue(currentPath || '');
+                if (onFilterPattern) {
+                    onFilterPattern(trimmed);
+                }
+                document.dispatchEvent(
+                    new CustomEvent('apply-pane-filter', {
+                        detail: { pattern: trimmed },
+                    })
+                );
+                return;
+            }
 
             if (editValue && editValue !== currentPath) {
                 // Convert standard SFTP URL to internal format if needed
@@ -373,7 +411,7 @@ const PathBreadcrumb = ({ onCopyPath, isVisible = true, onSearch }) => {
                             <React.Fragment key={segment.path}>
                                 {index > 0 && <span className="segment-divider">›</span>}
                                 <button
-                                    className={`segment-button ${index === pathSegments.length - 1 ? 'current' : ''}`}
+                                    className={`segment-button ${segment.isArchiveBadge ? 'archive-badge' : ''} ${index === pathSegments.length - 1 ? 'current' : ''}`}
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         handleSegmentClick(segment.path);

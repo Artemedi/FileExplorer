@@ -79,6 +79,18 @@
     font-weight: 600;
 }
 
+.segment-button.archive-badge {
+    background-color: color-mix(in srgb, var(--accent) 14%, transparent);
+    border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+    font-weight: 600;
+    gap: 4px;
+}
+
+.segment-button.archive-badge:hover {
+    background-color: color-mix(in srgb, var(--accent) 24%, transparent);
+    border-color: var(--accent);
+}
+
 .segment-divider {
     display: inline-flex;
     align-items: center;

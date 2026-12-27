@@ -3,6 +3,8 @@ import { useHistory } from '../../providers/HistoryProvider';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { useSftp } from '../../providers/SftpProvider';
 import { useTranslation } from '../../i18n';
+import { getFileName } from '../../utils/pathUtils';
+import { isArchivePath, parseArchivePath } from '../../utils/archivePaths';
 import IconButton from '../common/IconButton';
 import './tabs.css';
 
@@ -225,6 +227,18 @@ const TabManager = ({ children }) => {
      */
     const getTabTitle = (path) => {
         if (!path) return 'Home';
+
+        if (isArchivePath(path)) {
+            const parsed = parseArchivePath(path);
+            if (parsed) {
+                const archName = getFileName(parsed.archivePath) || 'Archive';
+                if (!parsed.innerPath) {
+                    return `📦 ${archName}`;
+                }
+                const leaf = getFileName(parsed.innerPath) || parsed.innerPath;
+                return `📦 ${archName}: ${leaf}`;
+            }
+        }
         
         // Handle SFTP paths
         if (isSftpPath(path)) {
