@@ -1,6 +1,6 @@
 [package]
 name = "explr"
-version = "0.3.0"
+version = "0.3.1"
 description = "Explr - Modern File Explorer"
 authors = ["Conaticus", "ProtogenDelta", "Marco Brandt", "Lauritz Wiebusch", "Daniel Schatz", "Sören Panten"]
 license = ""
@@ -12,6 +12,7 @@ tauri = { version = "2.4", features = [ "protocol-asset", "unstable"] }
 serde = { version = "1", features = ["derive"] }
 sysinfo = "0.33.1"
 walkdir = "2.3.3"
+jwalk = "0.8"
 infer = "0.19.0"
 tokio = { version = "1.28.2", features = ["full"] }
 tauri-plugin-shell = "2"

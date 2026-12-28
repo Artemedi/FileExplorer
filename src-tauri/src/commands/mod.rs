@@ -1,6 +1,7 @@
 pub mod archive_commands;
 pub mod clipboard_commands;
 pub mod command_exec_commands;
+pub mod disk_usage_commands;
 pub mod file_lockers;
 pub mod file_system_operation_commands;
 pub mod hash_commands;

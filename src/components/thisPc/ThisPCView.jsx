@@ -3,9 +3,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { useFileSystem } from '../../providers/FileSystemProvider';
 import { ExplorerTabsContext } from '../tabs/TabManager';
 import { formatFileSize } from '../../utils/formatters';
+import { useTranslation } from '../../i18n';
 import './thisPc.css';
 import {showConfirm, showError, showSuccess} from "../../utils/NotificationSystem.js";
 import DiskManagerModal from './DiskManagerModal';
+import DiskUsageModal from './DiskUsageModal';
 
 /**
  * ThisPCView component - Displays system information, user folders, and storage drives
@@ -18,6 +20,7 @@ const ThisPCView = () => {
     const [isLoading, setIsLoading] = useState(true);
     const { volumes, loadDirectory, loadVolumes } = useFileSystem();
     const explorerTabs = useContext(ExplorerTabsContext);
+    const { t } = useTranslation();
 
     // Common folders for different operating systems
     const [userFolders, setUserFolders] = useState([]);
@@ -25,6 +28,7 @@ const ThisPCView = () => {
     const [disksLoading, setDisksLoading] = useState(false);
     const [disksError, setDisksError] = useState(null);
     const [diskActionState, setDiskActionState] = useState(null);
+    const [diskUsageTarget, setDiskUsageTarget] = useState(null);
     const ejectTimerRef = useRef(null);
 
     const loadPhysicalDisks = async () => {
@@ -423,9 +427,21 @@ const ThisPCView = () => {
                                     </div>
                                 </div>
 
-                                {volume.is_removable && (
-                                    <div className="drive-actions">
+                                <div className="drive-actions">
+                                    <button
+                                        type="button"
+                                        className="analyze-space-button"
+                                        onClick={(e) => {
+                                            e.stopPropagation();
+                                            setDiskUsageTarget(volume.mount_point);
+                                        }}
+                                        title={t('diskUsage.analyzeSpace', 'Analyze Space')}
+                                    >
+                                        {t('diskUsage.analyzeSpace', 'Analyze Space')}
+                                    </button>
+                                    {volume.is_removable && (
                                         <button
+                                            type="button"
                                             className="eject-button"
                                             onClick={(e) => {
                                                 e.stopPropagation();
@@ -435,8 +451,8 @@ const ThisPCView = () => {
                                         >
                                             <span className="icon icon-eject"></span>
                                         </button>
-                                    </div>
-                                )}
+                                    )}
+                                </div>
                             </div>
                         );
                     })}
@@ -672,6 +688,15 @@ const ThisPCView = () => {
                     }}
                 />
             )}
+            <DiskUsageModal
+                isOpen={Boolean(diskUsageTarget)}
+                targetPath={diskUsageTarget}
+                onClose={() => setDiskUsageTarget(null)}
+                onNavigateToPath={(destPath) => {
+                    setDiskUsageTarget(null);
+                    handleFolderClick(destPath);
+                }}
+            />
         </div>
     );
 };

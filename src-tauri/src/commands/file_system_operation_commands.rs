@@ -119,7 +119,7 @@ fn is_trash_sharing_violation(err: &trash::Error) -> bool {
 }
 
 #[cfg(target_os = "windows")]
-fn trash_delete_with_retry(path: &str) -> Result<(), String> {
+pub(crate) fn trash_delete_with_retry(path: &str) -> Result<(), String> {
     let mut attempt = 0usize;
     loop {
         match trash::delete(path) {

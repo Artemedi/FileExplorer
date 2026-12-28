@@ -1539,6 +1539,17 @@ export default function ContextMenuProvider({ children, resolveConflict = null }
                     }
                 },
                 { type: 'separator' },
+                ...(!inArchiveDir && effectiveDir && !isSftpPath(effectiveDir) ? [{
+                    id: 'analyze-space',
+                    label: t('diskUsage.analyzeSpace', 'Analyze Space'),
+                    icon: 'search',
+                    disabled: isProcessing,
+                    action: () => {
+                        document.dispatchEvent(new CustomEvent('open-disk-usage-modal', {
+                            detail: { path: effectiveDir }
+                        }));
+                    }
+                }] : []),
                 {
                     id: 'properties',
                     label: 'Properties',
@@ -1899,6 +1910,23 @@ export default function ContextMenuProvider({ children, resolveConflict = null }
                     action: () => {
                         document.dispatchEvent(new CustomEvent('open-permissions-modal', {
                             detail: { item: contextTarget }
+                        }));
+                    }
+                }
+            );
+        }
+
+        if (isDirectory && selectionCount === 1 && !inArchiveDir && !isSftpPath(contextTarget.path)) {
+            menuItems.push(
+                { type: 'separator' },
+                {
+                    id: 'analyze-space',
+                    label: t('diskUsage.analyzeSpace', 'Analyze Space'),
+                    icon: 'search',
+                    disabled: isProcessing,
+                    action: () => {
+                        document.dispatchEvent(new CustomEvent('open-disk-usage-modal', {
+                            detail: { path: contextTarget.path }
                         }));
                     }
                 }

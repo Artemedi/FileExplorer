@@ -128,6 +128,10 @@ commands.allow = [
   "clipboard_sequence_number",
   "control_operation",
   "get_file_lockers",
+  "start_disk_usage_scan",
+  "cancel_disk_usage_scan",
+  "get_disk_usage_node",
+  "remove_disk_usage_node",
 ]
 
 [[permission]]

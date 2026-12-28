@@ -5,7 +5,7 @@
 <img src="./src-tauri/assets/images/original.png" alt="Логотип Explr" width="100"/>
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](https://www.gnu.org/licenses/gpl-3.0)
-[![Release](https://img.shields.io/badge/Release-v0.3.0-blue.svg)](https://github.com/Artemedi/FileExplorer/releases/tag/v0.3.0)
+[![Release](https://img.shields.io/badge/Release-v0.3.1-blue.svg)](https://github.com/Artemedi/FileExplorer/releases/tag/v0.3.1)
 
 **Высокопроизводительный кроссплатформенный файловый менеджер на Rust, Tauri v2 и React 19**
 
@@ -17,6 +17,11 @@
 
 ## ✨ Основные возможности
 
+- **📊 Анализатор занятого места диска (WinDirStat):**
+  - Многопоточный сканер на базе `jwalk` без прав администратора/root с безопасной кроссплатформенной фильтрацией: пропуск Windows reparse-точек и облачных placeholder-файлов (OneDrive/iCloud), обход строго в пределах одной ФС (`same_file_system`) и дедупликация жёстких ссылок `(dev, ino)` на Linux, защита от двойного учёта APFS (`/System/Volumes/Data`) на macOS.
+  - Переключение режима расчёта **Логический размер** / **На диске** (`GetCompressedFileSizeW` / кластерное округление на Windows, `blocks * 512` на Unix).
+  - Интерактивная карта **Squarified Treemap** на HiDPI `<canvas>`, дерево каталогов с мгновенным погружением (drill-down) и таблица расширений с цветовой подсветкой.
+  - Мгновенное удаление выбранных файлов и папок в системную корзину (`remove_disk_usage_node`) с моментальным пересчётом дерева без повторного сканирования; запуск прямо с карточек дисков в **«Этот компьютер»** и из контекстного меню любой локальной папки.
 - **⚡ Ускоренный Win32-листинг и виртуализация больших каталогов:** прямой обход на Windows через `FindFirstFileExW` (`FindExInfoBasic` + `FIND_FIRST_EX_LARGE_FETCH` с корректной поддержкой junction-точек и симлинков), неблокирующая фоновая догрузка счётчиков подпапок (`get_directory_child_counts`), оконная DOM-виртуализация списка `FileList` и `O(1)` индексы выделения, табличные цифры `tabular-nums` и чёткий индикатор клавиатурного фокуса.
 - **🗜️ Архивы как виртуальные папки:** прозрачный вход внутрь `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.7z`, `.gz` и `.zst` без предварительной распаковки (`archive:<путь>::/<внутри>`), потоковый просмотр текста по `F3` окнами по `256 KiB` прямо из архива и выборочное извлечение файлов и папок (`F5` в соседнюю панель, Drag & Drop, `Ctrl+C`/`Ctrl+V` и контекстное меню).
 - **🔎 Строка быстрой фильтрации и глобальный поиск:**
@@ -97,6 +102,7 @@
 
 - **Бэкенд (`src-tauri/src/`):**
   - `commands/` — модульные Tauri-команды:
+    - анализатор занятого места диска (`disk_usage_commands`: параллельный сканер `jwalk` без прав администратора, защита Windows reparse/cloud, Linux `same_file_system` + дедупликация hardlink, macOS APFS guard, кэшированное дерево с мгновенным удалением в корзину без пересканирования);
     - локальная ФС (`file_system_operation_commands`: Win32 `FindFirstFileExW`, фоновый подсчёт потомков и рекурсивного размера папок, атомарная замена файлов, двухфазный `bulk_rename_items`, пакетная корзина);
     - виртуальная ФС архивов (`archive_commands`: `.zip`, `.tar`, `.tar.gz`/`.tgz`, `.tar.zst`/`.tzst`, `.7z`, `.gz`, `.zst`, потоковый `256 KiB` текст и защищённое извлечение);
     - реестр управления фоновыми операциями (`operations_control`: `OperationToken` с кооперативными паузой, возобновлением и отменой);
@@ -108,8 +114,8 @@
   - `error_handling/` — централизованные структурированные ошибки (`thiserror` + `ErrorCode`).
 - **Фронтенд (`src/`):**
   - `providers/` — иерархия контекстов (`FileSystemProvider`, `SftpProvider`, `OperationsProvider`, `UndoProvider`, `ContextMenuProvider`, `HistoryProvider`, `SettingsProvider`, `ThemeProvider`).
-  - `components/` — модульные UI-компоненты (`explorer` с оконной виртуализацией `FileList` и полосой фильтрации, `editor`, `terminal`, `thisPc`, `network`, `search`, `settings`, `preview`, `common` включая `BulkRenameModal`, `FileLockersModal`, `OperationsIndicator`).
-  - `utils/` — чистые движки маршрутизации архивных URI (`archivePaths.js`), фильтрации по маскам (`wildcardFilter.js`), предпросмотра массового переименования (`bulkRenameEngine.js`) и анализа ошибок блокировки (`fileLockUtils.js`).
+  - `components/` — модульные UI-компоненты (`explorer` с оконной виртуализацией `FileList` и полосой фильтрации, `editor`, `terminal`, `thisPc` включая `DiskUsageModal` со Squarified Treemap на HiDPI `<canvas>`, `network`, `search`, `settings`, `preview`, `common` включая `BulkRenameModal`, `FileLockersModal`, `OperationsIndicator`).
+  - `utils/` — чистые движки маршрутизации архивных URI (`archivePaths.js`), фильтрации по маскам (`wildcardFilter.js`), предпросмотра массового переименования (`bulkRenameEngine.js`), анализа ошибок блокировки (`fileLockUtils.js`) и алгоритма `squarifiedTreemap.js`.
   - `i18n/` — строго симметричная локализация (`ru.json`, `en.json`), проверяемая автотестами.
 
 ---

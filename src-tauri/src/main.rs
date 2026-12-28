@@ -9,7 +9,7 @@ mod search_engine;
 mod state;
 
 use crate::commands::{
-    archive_commands, clipboard_commands, command_exec_commands, file_lockers,
+    archive_commands, clipboard_commands, command_exec_commands, disk_usage_commands, file_lockers,
     file_system_operation_commands, hash_commands, meta_data_commands, operations_control,
     permission_commands, preview_commands, search_engine_commands, settings_commands,
     sftp_file_system_operation_commands, ssh_commands, system_integration_commands,
@@ -167,6 +167,11 @@ fn all_commands() -> fn(Invoke) -> bool {
         // Operation control & file locker commands
         operations_control::control_operation,
         file_lockers::get_file_lockers,
+        // Disk usage analyzer commands
+        disk_usage_commands::start_disk_usage_scan,
+        disk_usage_commands::cancel_disk_usage_scan,
+        disk_usage_commands::get_disk_usage_node,
+        disk_usage_commands::remove_disk_usage_node,
     ]
 }
 

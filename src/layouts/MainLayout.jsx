@@ -44,6 +44,7 @@ import TemplateList from '../components/templates/TemplateList';
 import PreviewModal from '../components/preview/PreviewModal';
 import TextEditorModal from '../components/editor/TextEditorModal';
 import FileLockersModal from '../components/common/FileLockersModal';
+import DiskUsageModal from '../components/thisPc/DiskUsageModal';
 
 // Hash Modals
 import HashFileModal from '../components/common/HashFileModal.jsx';
@@ -133,6 +134,7 @@ const MainLayout = () => {
     const [hashDisplayData, setHashDisplayData] = useState({ hash: '', fileName: '' });
     const [columnsPerRow, setColumnsPerRow] = useState(4); // Track columns for preview navigation
     const [editorItem, setEditorItem] = useState(null);
+    const [diskUsagePath, setDiskUsagePath] = useState(null);
     const [fileLockersModal, setFileLockersModal] = useState({
         isOpen: false,
         paths: [],
@@ -641,9 +643,16 @@ const MainLayout = () => {
         }
     };
 
+    const handleOpenDiskUsageModal = (e) => {
+        if (e.detail?.path) {
+            setDiskUsagePath(e.detail.path);
+        }
+    };
+
     document.addEventListener('open-templates', handleOpenTemplates);
     document.addEventListener('open-text-editor', handleOpenTextEditor);
     document.addEventListener('open-file-lockers-modal', handleOpenFileLockersModal);
+    document.addEventListener('open-disk-usage-modal', handleOpenDiskUsageModal);
     document.addEventListener('show-properties', handleShowProperties);
     document.addEventListener('open-this-pc', handleOpenThisPC);
     document.addEventListener('open-network', handleOpenNetwork);
@@ -727,6 +736,7 @@ const MainLayout = () => {
             document.removeEventListener('open-templates', handleOpenTemplates);
             document.removeEventListener('open-text-editor', handleOpenTextEditor);
             document.removeEventListener('open-file-lockers-modal', handleOpenFileLockersModal);
+            document.removeEventListener('open-disk-usage-modal', handleOpenDiskUsageModal);
             document.removeEventListener('show-properties', handleShowProperties);
             document.removeEventListener('open-this-pc', handleOpenThisPC);
             document.removeEventListener('open-network', handleOpenNetwork);
@@ -1778,6 +1788,16 @@ const MainLayout = () => {
                         isOpen: false,
                     }))
                 }
+            />
+
+            <DiskUsageModal
+                isOpen={Boolean(diskUsagePath)}
+                targetPath={diskUsagePath}
+                onClose={() => setDiskUsagePath(null)}
+                onNavigateToPath={(destPath) => {
+                    setDiskUsagePath(null);
+                    loadDirectory(destPath);
+                }}
             />
 
             <ConflictResolutionModal />

@@ -188,7 +188,28 @@
 
 .drive-actions {
     display: flex;
+    align-items: center;
     gap: var(--space-xs);
+    flex-shrink: 0;
+}
+
+.analyze-space-button {
+    padding: 5px 10px;
+    font-size: var(--font-size-xs);
+    font-weight: var(--font-weight-medium);
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--border);
+    background: var(--background-tertiary);
+    color: var(--text-primary);
+    cursor: pointer;
+    white-space: nowrap;
+    transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
+}
+
+.analyze-space-button:hover {
+    background: var(--accent-surface);
+    border-color: var(--accent);
+    color: var(--accent);
 }
 
 .eject-button {

@@ -167,6 +167,77 @@ export interface RenamePair {
     new_path: string;
 }
 
+export interface DiskUsageProgressPayload {
+    scan_id: string;
+    scanned_files: number;
+    scanned_dirs: number;
+    total_bytes: number;
+    skipped_entries: number;
+    current_path: string;
+}
+
+export interface DiskUsageExtensionStat {
+    ext: string;
+    bytes: number;
+    file_count: number;
+    percentage: number;
+}
+
+export interface DiskUsageChildEntry {
+    name: string;
+    path: string;
+    is_dir: boolean;
+    size: number;
+    file_count: number;
+    dir_count: number;
+    percentage: number;
+    ext: string | null;
+    is_aggregated_other: boolean;
+}
+
+export interface DiskUsageBreadcrumb {
+    name: string;
+    path: string;
+}
+
+export interface DiskUsageTreemapItem {
+    name: string;
+    path: string;
+    is_dir: boolean;
+    size: number;
+    ext: string;
+    file_count: number;
+    dir_count: number;
+}
+
+export interface DiskUsageNodeView {
+    scan_id: string;
+    root_path: string;
+    node_path: string;
+    name: string;
+    total_bytes: number;
+    file_count: number;
+    dir_count: number;
+    children: DiskUsageChildEntry[];
+    breadcrumbs: DiskUsageBreadcrumb[];
+    extensions: DiskUsageExtensionStat[];
+    treemap_items: DiskUsageTreemapItem[];
+}
+
+export interface DiskUsageScanSummary {
+    scan_id: string;
+    root_path: string;
+    total_bytes: number;
+    scanned_files: number;
+    scanned_dirs: number;
+    skipped_entries: number;
+    cancelled: boolean;
+    use_allocated_size: boolean;
+    duration_ms: number;
+    extensions: DiskUsageExtensionStat[];
+    root_view: DiskUsageNodeView;
+}
+
 export interface TauriCommands extends SystemIntegrationCommands {
     // Filesystem
     open_file: (args: { path: string }) => Promise<string>;
@@ -252,4 +323,20 @@ export interface TauriCommands extends SystemIntegrationCommands {
     remove_sftp_credentials: (args: { connectionId: string }) => Promise<void>;
     has_sftp_credentials: (args: { connectionId: string }) => Promise<boolean>;
     trust_sftp_host_key: (args: { host: string; port: number; fingerprint: string }) => Promise<void>;
+
+    // Disk Usage Analyzer
+    start_disk_usage_scan: (args: {
+        rootPath: string;
+        scanId: string;
+        useAllocatedSize?: boolean;
+    }) => Promise<DiskUsageScanSummary>;
+    cancel_disk_usage_scan: (args: { scanId: string }) => Promise<void>;
+    get_disk_usage_node: (args: {
+        scanId: string;
+        nodePath: string;
+    }) => Promise<DiskUsageNodeView>;
+    remove_disk_usage_node: (args: {
+        scanId: string;
+        nodePath: string;
+    }) => Promise<DiskUsageNodeView>;
 }
